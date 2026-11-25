@@ -259,9 +259,9 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
             for b in grp.get("buckets", []):
                 bid = (b.get("bucketId") or "").lower()
                 win = (b.get("refreshWindowLabel") or b.get("window") or "").lower()
-                rem = b.get("remainingFraction")
-                if rem is None:
-                    continue
+                # proto3 JSON omits zero-valued fields: a missing remainingFraction means 0% left
+                # (e.g. "You have hit your weekly limit"), NOT "unknown".
+                rem = b.get("remainingFraction", 0.0)
                 pct_val = round(float(rem) * 100.0, 1)
                 reset_str = format_reset_short(b.get("resetTime"))
                 if bid == "gemini-weekly" or (is_gemini_grp and win == "weekly"):
