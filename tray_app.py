@@ -1,0 +1,624 @@
+﻿import ctypes
+from ctypes import wintypes
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import winreg
+
+import pystray
+import webview
+from PIL import Image, ImageDraw
+
+import switcher_core as core
+import wincred
+
+wincred.patch_core(core)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP_NAME = "AntigravityTraySwitcher"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+CSS_WIDTH = 360
+
+LOG = os.path.join(HERE, "tray.log")
+logging.basicConfig(
+    filename=LOG,
+    level=logging.INFO,
+    format="%(asctime)s %(threadName)s %(message)s",
+    encoding="utf-8",
+)
+sys.excepthook = lambda t, v, tb: logging.error("UNCAUGHT\n" + "".join(traceback.format_exception(t, v, tb)))
+threading.excepthook = lambda a: logging.error("THREAD\n" + "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
+
+
+# ---------- Win32 / DWM / Shell Taskbar Helpers ----------
+u32 = ctypes.windll.user32
+ole32 = ctypes.windll.ole32
+dwmapi = ctypes.windll.dwmapi
+
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+SPI_GETWORKAREA = 0x0030
+HWND_TOPMOST = ctypes.c_void_p(-1)
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+SWP_FRAMECHANGED = 0x0020
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+
+u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+u32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+u32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+u32.SetWindowPos.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+]
+u32.SetWindowPos.restype = wintypes.BOOL
+u32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+u32.GetDpiForWindow.restype = ctypes.c_uint
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_ulong),
+        ("Data2", ctypes.c_ushort),
+        ("Data3", ctypes.c_ushort),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+CLSID_TaskbarList = GUID(0x56FDF344, 0xFD6D, 0x11D0, (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90))
+IID_ITaskbarList = GUID(0x56FDF342, 0xFD6D, 0x11D0, (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90))
+
+
+def delete_taskbar_tab(hwnd: int):
+    """Directly instruct Windows Explorer via ITaskbarList::DeleteTab to remove any taskbar icon,
+    WITHOUT calling WinForms ShowInTaskbar (which would recreate the HWND and break WebView2)."""
+    try:
+        ole32.CoInitialize(None)
+        ppv = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(CLSID_TaskbarList), None, 1,  # CLSCTX_INPROC_SERVER
+            ctypes.byref(IID_ITaskbarList), ctypes.byref(ppv),
+        )
+        if hr == 0 and ppv.value:
+            vtbl = ctypes.cast(ctypes.cast(ppv, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            # IUnknown: 0=QueryInterface, 1=AddRef, 2=Release; ITaskbarList: 3=HrInit, 4=AddTab, 5=DeleteTab
+            HrInit = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vtbl[3])
+            DeleteTab = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(vtbl[5])
+            Release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+            if HrInit(ppv) == 0:
+                DeleteTab(ppv, ctypes.c_void_p(hwnd))
+            Release(ppv)
+    except Exception as e:
+        logging.warning("delete_taskbar_tab error: %s", e)
+
+
+def apply_popup_chrome(hwnd: int):
+    """Apply rounded corners, subtle dark border, tool-window style, and remove taskbar button."""
+    if not hwnd:
+        return
+    # 1. ToolWindow style (hides from Alt+Tab and prevents new taskbar button)
+    ex = u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    new_ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+    if new_ex != ex:
+        u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex)
+        u32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+
+    # 2. Explicitly delete tab from Explorer Taskbar
+    delete_taskbar_tab(hwnd)
+
+    # 3. Windows 11 DWM rounded corners (DWMWCP_ROUND = 2) & subtle border (#383333 BGR -> #333338)
+    try:
+        corner = ctypes.c_int(2)
+        dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        border_color = ctypes.c_int(0x00383333)
+        dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 34, ctypes.byref(border_color), ctypes.sizeof(border_color))
+    except Exception:
+        pass
+
+
+def restart_antigravity_windows():
+    exe = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity", "Antigravity.exe")
+    subprocess.run(["taskkill", "/F", "/IM", "Antigravity.exe", "/T"], capture_output=True)
+    subprocess.run(["taskkill", "/F", "/IM", "language_server.exe", "/T"], capture_output=True)
+    time.sleep(1.5)
+    if os.path.exists(exe):
+        subprocess.Popen([exe], close_fds=True)
+
+
+core.restart_antigravity = restart_antigravity_windows
+
+
+def msgbox(text, title="Antigravity Switcher", yesno=False):
+    flags = 0x00040000 | 0x00001000  # TOPMOST | SYSTEMMODAL
+    flags |= 0x24 if yesno else 0x40
+    return u32.MessageBoxW(0, text, title, flags) == 6 if yesno else None
+
+
+def startup_cmd():
+    pw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pw if os.path.exists(pw) else sys.executable}" "{os.path.join(HERE, "tray_app.py")}" --autostart'
+
+
+def autostart_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def tray_image():
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((6, 6, 58, 58), fill="#18181b", outline="#38bdf8", width=4)
+    d.ellipse((20, 20, 44, 44), fill="#22c55e")
+    return img
+
+
+def format_reset_short(iso_str: str):
+    """Format an ISO-8601 UTC timestamp into a compact countdown like '6d 22h', '3h 53m', or '15m'."""
+    if not iso_str:
+        return None
+    try:
+        from datetime import datetime, timezone
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        secs = int((dt - datetime.now(timezone.utc)).total_seconds())
+        if secs <= 0:
+            return None
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return f"{days}d {hours}h"
+        if hours > 0:
+            return f"{hours}h {mins}m"
+        return f"{max(1, mins)}m"
+    except Exception:
+        return None
+
+
+def fetch_gemini_quota_only(token_str: str, known_email: str = None):
+    """Query Antigravity's official AI Code quota endpoint (aicode.googleapis.com/v1alpha:fetchQuotaStatus)
+    and extract ONLY Gemini Models ('gemini-weekly' and 'gemini-5h') remaining percentages."""
+    import base64
+    import json
+    import urllib.parse
+    import urllib.request
+
+    if not token_str or not token_str.startswith("go-keyring-base64:"):
+        return None
+    try:
+        raw_b64 = token_str.split("go-keyring-base64:", 1)[1]
+        data = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+        t_obj = data.get("token", {})
+        access_token = t_obj.get("access_token")
+        rf = t_obj.get("refresh_token")
+
+        quota_data = None
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus",
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "User-Agent": "antigravity",
+                    },
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    quota_data = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception:
+                if attempt == 0 and rf:
+                    try:
+                        params = urllib.parse.urlencode({
+                            "client_id": core.OAUTH_CLIENT_ID,
+                            "client_secret": core.OAUTH_CLIENT_SECRET,
+                            "grant_type": "refresh_token",
+                            "refresh_token": rf,
+                        }).encode("utf-8")
+                        req_rf = urllib.request.Request("https://oauth2.googleapis.com/token", data=params)
+                        with urllib.request.urlopen(req_rf, timeout=4.0) as r:
+                            access_token = json.loads(r.read().decode("utf-8")).get("access_token")
+                    except Exception:
+                        return None
+                else:
+                    return None
+
+        if not quota_data:
+            return None
+
+        email = known_email
+        if not email or "@" not in email:
+            try:
+                req_u = urllib.request.Request(
+                    "https://www.googleapis.com/oauth2/v3/userinfo",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                with urllib.request.urlopen(req_u, timeout=2.5) as r:
+                    email = json.loads(r.read().decode("utf-8")).get("email") or email
+            except Exception:
+                pass
+
+        week_pct = None
+        h5_pct = None
+        week_reset = None
+        h5_reset = None
+        groups = quota_data.get("quotaSummary", {}).get("groups", [])
+        for grp in groups:
+            is_gemini_grp = "gemini" in (grp.get("displayName") or "").lower()
+            for b in grp.get("buckets", []):
+                bid = (b.get("bucketId") or "").lower()
+                win = (b.get("refreshWindowLabel") or b.get("window") or "").lower()
+                rem = b.get("remainingFraction")
+                if rem is None:
+                    continue
+                pct_val = round(float(rem) * 100.0, 1)
+                reset_str = format_reset_short(b.get("resetTime"))
+                if bid == "gemini-weekly" or (is_gemini_grp and win == "weekly"):
+                    week_pct = pct_val
+                    week_reset = reset_str
+                elif bid == "gemini-5h" or (is_gemini_grp and win == "5h"):
+                    h5_pct = pct_val
+                    h5_reset = reset_str
+
+        return {
+            "email": email,
+            "week": week_pct if week_pct is not None else 100.0,
+            "h5": h5_pct if h5_pct is not None else 100.0,
+            "week_reset": week_reset,
+            "h5_reset": h5_reset,
+        }
+    except Exception as e:
+        logging.warning("fetch_gemini_quota_only error: %s", e)
+        return None
+
+
+# ---------- JS <-> Python bridge ----------
+class Api:
+    def __init__(self):
+        self._window = None
+        self._icon = None
+        self._hwnd = 0
+        self._css_height = 290
+        self._visible = False
+        self._last_blur = 0.0
+        self._shown_at = 0.0
+        self._ready = threading.Event()
+        self._cache = {}
+        self._lock = threading.Lock()
+
+    def _get_hwnd(self) -> int:
+        if self._hwnd:
+            return self._hwnd
+        native = getattr(self._window, "native", None)
+        if native is not None:
+            try:
+                self._hwnd = int(native.Handle.ToInt64())
+            except Exception:
+                pass
+        return self._hwnd
+
+    def _place_native(self):
+        hwnd = self._get_hwnd()
+        if not hwnd:
+            return
+        dpi = u32.GetDpiForWindow(hwnd) or 96
+        scale = dpi / 96.0
+
+        rect = wintypes.RECT()
+        u32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
+
+        phys_w = int(round(CSS_WIDTH * scale))
+        phys_h = int(round(self._css_height * scale))
+        margin_x = int(round(12 * scale))
+        margin_y = int(round(10 * scale))
+
+        x = rect.right - phys_w - margin_x
+        y = rect.bottom - phys_h - margin_y
+
+        flags = SWP_SHOWWINDOW if self._visible else SWP_NOACTIVATE
+        u32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, flags)
+
+    def resize(self, h):
+        self._css_height = max(180, int(h))
+        if self._visible:
+            self._place_native()
+
+    def show(self):
+        if not self._ready.is_set():
+            logging.info("show: waiting briefly for webview ready")
+            self._ready.wait(3.0)
+        hwnd = self._get_hwnd()
+        self._visible = True
+        self._shown_at = time.time()
+        self._place_native()
+        self._window.show()
+        apply_popup_chrome(hwnd)
+        self._place_native()
+        u32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+        logging.info("show: displayed hwnd=%s h=%s", hwnd, self._css_height)
+        threading.Thread(
+            target=lambda: self._safe_eval("window.onShow && window.onShow()"),
+            daemon=True,
+        ).start()
+
+    def _safe_eval(self, js: str):
+        try:
+            self._ready.wait(5.0)
+            self._window.evaluate_js(js)
+        except Exception as e:
+            logging.warning("evaluate_js error: %s", e)
+
+    def hide(self):
+        self._visible = False
+        try:
+            self._window.hide()
+        except Exception:
+            pass
+
+    def blurred(self):
+        if self._visible and (time.time() - self._shown_at) > 0.45:
+            self._last_blur = time.time()
+            self.hide()
+
+    def toggle(self, *_):
+        if self._visible:
+            self.hide()
+        elif (time.time() - self._last_blur) > 0.30:
+            self.show()
+
+    # --- Account & Usage Data ---
+    def get_accounts(self, fetch_usage=True):
+        from concurrent.futures import ThreadPoolExecutor
+
+        manifest = core.load_manifest()
+        current = core.get_current_keychain_token()
+        manifest_dirty = False
+        items = list(manifest.items())
+
+        tokens = {}
+        for key, info in items:
+            tf = info.get("token_file")
+            if tf and os.path.exists(tf):
+                with open(tf, "r", encoding="utf-8") as f:
+                    tokens[key] = f.read().strip()
+            else:
+                tokens[key] = ""
+
+        fetched_map = {}
+        if fetch_usage and items:
+            def _fetch_one(kv):
+                k, inf = kv
+                tok = tokens.get(k, "")
+                if not tok:
+                    return k, None
+                with self._lock:
+                    c_email = self._cache.get(k, {}).get("email")
+                known = inf.get("email") or c_email or k
+                return k, fetch_gemini_quota_only(tok, known_email=known if "@" in known else None)
+
+            with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+                for k, res in pool.map(_fetch_one, items):
+                    fetched_map[k] = res
+
+        out = []
+        for key, info in items:
+            tok = tokens.get(key, "")
+            with self._lock:
+                cached = self._cache.get(key, {})
+
+            email = info.get("email") or cached.get("email") or key
+            h5 = cached.get("h5")
+            wk = cached.get("week")
+            h5_reset = cached.get("h5_reset")
+            wk_reset = cached.get("week_reset")
+
+            u = fetched_map.get(key)
+            if u:
+                h5 = u["h5"]
+                wk = u["week"]
+                h5_reset = u.get("h5_reset")
+                wk_reset = u.get("week_reset")
+                real_email = u.get("email")
+                if real_email and "@" in real_email:
+                    email = real_email
+                    if info.get("email") != real_email:
+                        info["email"] = real_email
+                        manifest_dirty = True
+                with self._lock:
+                    self._cache[key] = {
+                        "h5": h5,
+                        "week": wk,
+                        "h5_reset": h5_reset,
+                        "week_reset": wk_reset,
+                        "email": email,
+                    }
+
+            out.append({
+                "key": key,
+                "email": email,
+                "active": bool(current and tok == current),
+                "h5": h5,
+                "week": wk,
+                "h5_reset": h5_reset,
+                "week_reset": wk_reset,
+            })
+
+        if manifest_dirty:
+            try:
+                core.save_manifest(manifest)
+            except Exception:
+                pass
+        return out
+
+    def select(self, key, restart):
+        self.hide()
+        threading.Thread(target=self._switch, args=(key, restart), daemon=True).start()
+
+    def _switch(self, key, restart):
+        m = core.load_manifest()
+        tf = m.get(key, {}).get("token_file")
+        if not tf or not os.path.exists(tf):
+            msgbox(f"ไม่พบไฟล์ Token ของบัญชี '{key}'")
+            return
+        with open(tf, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        if tok == core.get_current_keychain_token():
+            logging.info("switch: %s already active, skipping", key)
+            return
+        ok, err = core.set_keychain_token(tok)
+        if not ok:
+            msgbox(f"สลับบัญชีไม่สำเร็จ: {err}")
+            return
+        if restart:
+            core.restart_antigravity()
+
+    def get_autostart(self):
+        return autostart_enabled()
+
+    def set_autostart(self, enabled):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+                if enabled:
+                    winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, startup_cmd())
+                else:
+                    try:
+                        winreg.DeleteValue(k, APP_NAME)
+                    except FileNotFoundError:
+                        pass
+        except OSError:
+            pass
+        return autostart_enabled()
+
+    def add_account(self):
+        self.hide()
+        threading.Thread(target=self._add_wizard, daemon=True).start()
+
+    def _add_wizard(self):
+        try:
+            curr = core.get_current_keychain_token()
+            m = core.load_manifest()
+            saved = {
+                open(v["token_file"], encoding="utf-8").read().strip()
+                for v in m.values()
+                if v.get("token_file") and os.path.exists(v["token_file"])
+            }
+            if curr and curr not in saved and msgbox("บัญชีที่ใช้อยู่ยังไม่ได้บันทึก\nต้องการบันทึกก่อนไหม?", yesno=True):
+                core.save_current_account()
+            if not msgbox("Antigravity จะ Restart ในโหมด Login\nให้ล็อกอินด้วย Gmail ใหม่ แล้วกลับมากด Yes\n\nเริ่มเลยไหม?", yesno=True):
+                return
+            core.delete_keychain_token()
+            core.restart_antigravity()
+            while True:
+                if not msgbox("ล็อกอินใน Antigravity เสร็จแล้วใช่ไหม?\nกด Yes เพื่อบันทึกบัญชีนี้ (No = ยกเลิก)", yesno=True):
+                    return
+                tok = core.get_current_keychain_token()
+                if tok and tok != curr:
+                    email = core.extract_email_from_token(tok) or f"Account {len(core.load_manifest()) + 1}"
+                    core.save_current_account(custom_label=email)
+                    self.get_accounts(fetch_usage=True)
+                    msgbox(f"บันทึกบัญชี '{email}' เรียบร้อยแล้ว!")
+                    return
+                msgbox("ยังไม่พบการ Login ใหม่ กรุณาล็อกอินใน Antigravity ให้เสร็จแล้วลองอีกครั้ง")
+        except Exception as e:
+            msgbox(f"Add Account error: {e}")
+
+    def quit(self):
+        if self._icon:
+            self._icon.stop()
+        try:
+            self._window.destroy()
+        except Exception:
+            os._exit(0)
+
+
+def kill_previous_instances():
+    """Ensure any stale/background instance is terminated so this desktop launch takes over cleanly."""
+    my_pid = os.getpid()
+    ps_cmd = (
+        f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {my_pid} -and "
+        f"$_.Name -match '^pythonw?\\.exe$' -and $_.CommandLine -match 'tray_app\\.py' }} | "
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+            capture_output=True,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+def main():
+    kill_previous_instances()
+    logging.info("start pid=%s argv=%s", os.getpid(), sys.argv)
+    api = Api()
+    html_path = os.path.join(HERE, "tray_ui.html")
+
+    # Pre-warm usage cache in background immediately so first click is instant
+    threading.Thread(target=lambda: api.get_accounts(fetch_usage=True), daemon=True).start()
+
+    api._window = webview.create_window(
+        "Antigravity Switcher",
+        html_path,
+        js_api=api,
+        width=CSS_WIDTH,
+        height=290,
+        frameless=True,
+        on_top=True,
+        hidden=True,
+        resizable=False,
+        easy_drag=False,
+        background_color="#18181b",
+        focus=True,
+    )
+
+    def on_loaded():
+        logging.info("webview page loaded")
+        api._ready.set()
+        apply_popup_chrome(api._get_hwnd())
+
+    api._window.events.loaded += on_loaded
+
+    api._icon = pystray.Icon(
+        APP_NAME,
+        tray_image(),
+        "Antigravity Switcher",
+        pystray.Menu(
+            pystray.MenuItem("Open Switcher", api.toggle, default=True),
+            pystray.MenuItem("Refresh Usage", lambda i, it: threading.Thread(target=api.get_accounts, args=(True,), daemon=True).start()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", lambda i, it: api.quit()),
+        ),
+    )
+    api._icon.run_detached()
+    logging.info("tray icon started")
+
+    def on_start():
+        logging.info("webview loop started")
+        for _ in range(50):
+            if api._get_hwnd():
+                apply_popup_chrome(api._get_hwnd())
+                break
+            time.sleep(0.05)
+        if "--autostart" not in sys.argv:
+            api._ready.wait(5.0)
+            api.show()
+
+    webview.start(on_start)
+
+
+if __name__ == "__main__":
+    main()

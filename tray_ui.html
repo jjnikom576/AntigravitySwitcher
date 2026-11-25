@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8" />
+<style>
+  :root {
+    --tray-bg: #18181b;
+    --tray-border: rgba(255, 255, 255, 0.12);
+    --hover-bg: rgba(255, 255, 255, 0.08);
+    --active-bg: rgba(56, 189, 248, 0.14);
+    --active-border: rgba(56, 189, 248, 0.42);
+    --text-main: #f4f4f5;
+    --text-muted: #a1a1aa;
+    --green: #22c55e;
+    --yellow: #eab308;
+    --red: #ef4444;
+    --accent: #38bdf8;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 360px;
+    background: var(--tray-bg);
+    color: var(--text-main);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  .tray-container {
+    position: relative;
+    width: 360px;
+    background: var(--tray-bg);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .tray-header {
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--tray-border);
+  }
+  .tray-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .badge {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.18);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .refresh-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 14px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    line-height: 1;
+  }
+  .refresh-btn:hover { background: var(--hover-bg); color: var(--text-main); }
+  .refresh-btn.spin { animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Account List */
+  .account-list {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .account-item {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .account-item:hover { background: var(--hover-bg); }
+  .account-item.active {
+    background: var(--active-bg);
+    border-color: var(--active-border);
+    cursor: default;
+  }
+
+  .acc-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .acc-email {
+    font-size: 13px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 230px;
+  }
+  .check {
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+  .acc-status {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .account-item.active .acc-status {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  /* Type C Always-On Pill Row */
+  .usage-row {
+    display: grid;
+    grid-template-columns: 34px 1fr 68px 34px;
+    align-items: center;
+    gap: 7px;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 5px;
+  }
+  .bar-bg {
+    height: 5px;
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .fill-green { background: var(--green); }
+  .fill-yellow { background: var(--yellow); }
+  .fill-red { background: var(--red); }
+
+  /* Cute Pill Badges (Always Visible) */
+  .reset-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    font-size: 10px;
+    font-weight: 500;
+    padding: 1.5px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.06);
+    color: #f4f4f5;
+  }
+  .reset-pill.full {
+    background: rgba(34, 197, 94, 0.1);
+    border-color: rgba(34, 197, 94, 0.24);
+    color: #4ade80;
+  }
+  .reset-pill.warn {
+    background: rgba(234, 179, 8, 0.13);
+    border-color: rgba(234, 179, 8, 0.3);
+    color: #fbbf24;
+  }
+  .reset-pill.danger {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.32);
+    color: #f87171;
+  }
+
+  .pct-val {
+    text-align: right;
+    font-weight: 600;
+    color: #e4e4e7;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .empty {
+    padding: 20px 14px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+
+  /* Footer Settings */
+  .tray-footer {
+    border-top: 1px solid var(--tray-border);
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: rgba(0, 0, 0, 0.22);
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-main);
+  }
+  .switch {
+    position: relative;
+    width: 34px;
+    height: 18px;
+    background: rgba(255, 255, 255, 0.2);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s;
+    flex-shrink: 0;
+  }
+  .switch.on { background: var(--accent); }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    background: #fff;
+    border-radius: 50%;
+    transition: transform 0.15s;
+  }
+  .switch.on::after { transform: translateX(16px); }
+
+  .footer-actions {
+    display: flex;
+    justify-content: space-between;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .footer-actions span { cursor: pointer; transition: color 0.12s; }
+  .footer-actions span:hover { color: var(--text-main); }
+
+  /* Confirm Modal (Type C Pill Style) */
+  .confirm-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.62);
+    backdrop-filter: blur(3px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease;
+    z-index: 10;
+  }
+  .confirm-overlay.show { opacity: 1; pointer-events: auto; }
+  .confirm-box {
+    width: 312px;
+    background: #1f1f23;
+    border: 1px solid var(--tray-border);
+    border-radius: 10px;
+    padding: 16px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+    transform: scale(0.96);
+    transition: transform 0.15s ease;
+  }
+  .confirm-overlay.show .confirm-box { transform: scale(1); }
+  .confirm-title { font-size: 14px; font-weight: 600; margin-bottom: 12px; }
+  .confirm-flow {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    font-size: 12px;
+  }
+  .confirm-flow .from { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .confirm-flow .arrow { color: var(--text-muted); font-size: 11px; padding-left: 2px; }
+  .confirm-flow .to { color: var(--accent); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .confirm-quota-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .confirm-quota-row {
+    display: grid;
+    grid-template-columns: 34px 1fr 68px 34px;
+    align-items: center;
+    gap: 7px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .confirm-note {
+    font-size: 11px;
+    color: var(--yellow);
+    background: rgba(234, 179, 8, 0.08);
+    border: 1px solid rgba(234, 179, 8, 0.25);
+    border-radius: 6px;
+    padding: 7px 9px;
+    margin-bottom: 12px;
+    line-height: 1.45;
+  }
+  .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .btn {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 14px;
+    border-radius: 6px;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+  .btn-ghost { background: transparent; color: var(--text-muted); border-color: var(--tray-border); }
+  .btn-ghost:hover { background: var(--hover-bg); color: var(--text-main); }
+  .btn-primary { background: var(--accent); color: #0b1220; }
+  .btn-primary:hover { filter: brightness(1.1); }
+</style>
+</head>
+<body>
+<div id="root" class="tray-container">
+  <div>
+    <div class="tray-header">
+      <div class="tray-title">
+        <span>⚡ Antigravity Switcher</span>
+        <span class="badge">Gemini</span>
+      </div>
+      <button id="refreshBtn" class="refresh-btn" title="Refresh Usage" onclick="refresh()">↻</button>
+    </div>
+    <div id="accountList" class="account-list"></div>
+  </div>
+
+  <div class="tray-footer">
+    <div class="toggle-row">
+      <span>🚀 Auto-start with Windows</span>
+      <div id="autoStart" class="switch" onclick="toggleAuto()"></div>
+    </div>
+    <div class="toggle-row">
+      <span>🔄 Auto-restart Antigravity on switch</span>
+      <div id="autoRestart" class="switch on" onclick="toggleRestart()"></div>
+    </div>
+    <div class="footer-actions">
+      <span onclick="pywebview.api.add_account()">+ Add Account</span>
+      <span onclick="pywebview.api.quit()">Quit</span>
+    </div>
+  </div>
+
+  <div id="confirmOverlay" class="confirm-overlay" onclick="if(event.target===this)closeConfirm()">
+    <div id="confirmBox" class="confirm-box">
+      <div class="confirm-title">สลับบัญชีใช่ไหม?</div>
+      <div class="confirm-flow">
+        <span class="from" id="cFrom"></span>
+        <span class="arrow">↓</span>
+        <span class="to" id="cTo"></span>
+        <div class="confirm-quota-list" id="cQuota"></div>
+      </div>
+      <div class="confirm-note" id="cNote">⚠️ Antigravity จะถูกปิดแล้วเปิดใหม่ งานที่ค้างในแชทปัจจุบันจะหยุด</div>
+      <div class="confirm-actions">
+        <button class="btn btn-ghost" onclick="closeConfirm()">ยกเลิก</button>
+        <button class="btn btn-primary" onclick="doSwitch()">สลับเลย</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let accounts = [];
+let pendingIdx = null;
+let apiReady = false;
+
+const cls = p => p >= 50 ? "fill-green" : p >= 25 ? "fill-yellow" : "fill-red";
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const restartOn = () => document.getElementById("autoRestart").classList.contains("on");
+
+function makePill(val, resetStr) {
+  if (val === null || val === undefined) {
+    return `<span class="reset-pill">⏳ –</span>`;
+  }
+  if (val >= 100 || !resetStr) {
+    return `<span class="reset-pill full">✓ Full</span>`;
+  }
+  if (val < 25) {
+    return `<span class="reset-pill danger">⏳ ${esc(resetStr)}</span>`;
+  }
+  if (val < 50) {
+    return `<span class="reset-pill warn">⏳ ${esc(resetStr)}</span>`;
+  }
+  return `<span class="reset-pill">⏳ ${esc(resetStr)}</span>`;
+}
+
+function row(label, val, resetStr, rowClass = "usage-row") {
+  if (val === null || val === undefined) {
+    return `<div class="${rowClass}"><span>${label}</span><div class="bar-bg"></div>${makePill(null, null)}<span class="pct-val">–</span></div>`;
+  }
+  const v = Math.max(0, Math.min(100, Math.round(val)));
+  return `
+    <div class="${rowClass}">
+      <span>${label}</span>
+      <div class="bar-bg"><div class="bar-fill ${cls(val)}" style="width:${v}%"></div></div>
+      ${makePill(val, resetStr)}
+      <span class="pct-val">${v}%</span>
+    </div>`;
+}
+
+function render() {
+  const list = document.getElementById("accountList");
+  if (!accounts || !accounts.length) {
+    list.innerHTML = '<div class="empty">ยังไม่มีบัญชีที่บันทึกไว้<br>คลิก <b>+ Add Account</b> ด้านล่างเพื่อเพิ่มบัญชี</div>';
+  } else {
+    list.innerHTML = accounts.map((a, i) => `
+      <div class="account-item${a.active ? " active" : ""}" onclick="select(${i})">
+        <div class="acc-top">
+          <div class="acc-email">
+            ${a.active ? '<span class="check">✓</span>' : '<span style="width:12px;display:inline-block;flex-shrink:0"></span>'}
+            <span>${esc(a.email)}</span>
+          </div>
+          <span class="acc-status">${a.active ? "Active" : "Click to switch"}</span>
+        </div>
+        ${row("Week", a.week, a.week_reset)}
+        ${row("5h", a.h5, a.h5_reset)}
+      </div>`).join("");
+  }
+  fit();
+}
+
+function fit() {
+  if (!apiReady) return;
+  requestAnimationFrame(() => {
+    const root = document.getElementById("root");
+    const overlay = document.getElementById("confirmOverlay");
+    root.style.minHeight = "";
+    let h = root.offsetHeight;
+    if (overlay.classList.contains("show")) {
+      const boxH = document.getElementById("confirmBox").offsetHeight + 32;
+      if (boxH > h) {
+        root.style.minHeight = boxH + "px";
+        h = boxH;
+      }
+    }
+    pywebview.api.resize(h);
+  });
+}
+
+async function loadFastAndLive() {
+  if (!apiReady) return;
+  try {
+    const cached = await pywebview.api.get_accounts(false);
+    accounts = cached;
+    render();
+
+    const btn = document.getElementById("refreshBtn");
+    btn.classList.add("spin");
+    const live = await pywebview.api.get_accounts(true);
+    accounts = live;
+    render();
+    btn.classList.remove("spin");
+  } catch (e) {
+    document.getElementById("refreshBtn").classList.remove("spin");
+  }
+}
+
+async function refresh() {
+  if (!apiReady) return;
+  const btn = document.getElementById("refreshBtn");
+  btn.classList.add("spin");
+  try {
+    accounts = await pywebview.api.get_accounts(true);
+    render();
+  } finally {
+    btn.classList.remove("spin");
+  }
+}
+
+function select(i) {
+  if (!accounts[i] || accounts[i].active) return;
+  pendingIdx = i;
+  const cur = accounts.find(a => a.active);
+  const to = accounts[i];
+  document.getElementById("cFrom").textContent = cur ? cur.email : "(ไม่มีบัญชีที่ใช้อยู่)";
+  document.getElementById("cTo").textContent = to.email;
+  document.getElementById("cQuota").innerHTML =
+    row("Week", to.week, to.week_reset, "confirm-quota-row") +
+    row("5h", to.h5, to.h5_reset, "confirm-quota-row");
+  document.getElementById("cNote").style.display = restartOn() ? "block" : "none";
+  document.getElementById("confirmOverlay").classList.add("show");
+  fit();
+}
+
+function closeConfirm() {
+  document.getElementById("confirmOverlay").classList.remove("show");
+  pendingIdx = null;
+  fit();
+}
+
+function doSwitch() {
+  if (pendingIdx === null || !accounts[pendingIdx]) return;
+  const key = accounts[pendingIdx].key;
+  closeConfirm();
+  pywebview.api.select(key, restartOn());
+}
+
+document.addEventListener("keydown", e => {
+  if (!document.getElementById("confirmOverlay").classList.contains("show")) return;
+  if (e.key === "Escape") closeConfirm();
+  if (e.key === "Enter") doSwitch();
+});
+
+async function toggleAuto() {
+  const el = document.getElementById("autoStart");
+  el.classList.toggle("on", await pywebview.api.set_autostart(!el.classList.contains("on")));
+}
+
+function toggleRestart() {
+  document.getElementById("autoRestart").classList.toggle("on");
+}
+
+window.addEventListener("blur", () => {
+  if (apiReady) pywebview.api.blurred();
+});
+
+window.onShow = async () => {
+  if (!apiReady) return;
+  closeConfirm();
+  document.getElementById("autoStart").classList.toggle("on", await pywebview.api.get_autostart());
+  await loadFastAndLive();
+};
+
+window.addEventListener("pywebviewready", async () => {
+  apiReady = true;
+  await window.onShow();
+});
+</script>
+</body>
+</html>
