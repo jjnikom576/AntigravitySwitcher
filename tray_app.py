@@ -186,9 +186,32 @@ def format_reset_short(iso_str: str):
         return None
 
 
+def _get_antigravity_user_agent() -> str:
+    """Build versioned User-Agent (e.g. 'antigravity/2.35.2 windows/amd64') required by
+    daily-cloudcode-pa retrieveUserQuotaSummary to include the 'Gemini Models' quota group."""
+    import json
+    pkg_candidates = [
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity", "resources", "app", "package.json"),
+    ]
+    ver = "2.35.2"
+    for p in pkg_candidates:
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    ver = json.load(f).get("version") or ver
+                break
+            except Exception:
+                pass
+    return f"antigravity/{ver} windows/amd64"
+
+
+ANTIGRAVITY_UA = _get_antigravity_user_agent()
+
+
 def fetch_gemini_quota_only(token_str: str, known_email: str = None):
-    """Query Antigravity's official AI Code quota endpoint (aicode.googleapis.com/v1alpha:fetchQuotaStatus)
-    and extract ONLY Gemini Models ('gemini-weekly' and 'gemini-5h') remaining percentages."""
+    """Query Antigravity's authoritative quota summary endpoint
+    (POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary)
+    with a versioned User-Agent so the server returns the true 'Gemini Models' Weekly & 5h buckets."""
     import base64
     import json
     import urllib.parse
@@ -203,19 +226,20 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
         access_token = t_obj.get("access_token")
         rf = t_obj.get("refresh_token")
 
-        quota_data = None
+        quota_summary = None
         for attempt in range(2):
             try:
                 req = urllib.request.Request(
-                    "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus",
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
                     headers={
                         "Authorization": f"Bearer {access_token}",
-                        "User-Agent": "antigravity",
+                        "Content-Type": "application/json",
+                        "User-Agent": ANTIGRAVITY_UA,
                     },
-                    method="GET",
+                    data=b"{}",
                 )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
-                    quota_data = json.loads(resp.read().decode("utf-8"))
+                with urllib.request.urlopen(req, timeout=4.5) as resp:
+                    quota_summary = json.loads(resp.read().decode("utf-8"))
                 break
             except Exception:
                 if attempt == 0 and rf:
@@ -227,14 +251,14 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
                             "refresh_token": rf,
                         }).encode("utf-8")
                         req_rf = urllib.request.Request("https://oauth2.googleapis.com/token", data=params)
-                        with urllib.request.urlopen(req_rf, timeout=4.0) as r:
+                        with urllib.request.urlopen(req_rf, timeout=4.5) as r:
                             access_token = json.loads(r.read().decode("utf-8")).get("access_token")
                     except Exception:
                         return None
                 else:
                     return None
 
-        if not quota_data:
+        if not quota_summary:
             return None
 
         email = known_email
@@ -253,87 +277,28 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
         h5_pct = None
         week_reset = None
         h5_reset = None
-        from datetime import datetime, timezone
 
-        def _secs_left(iso_str):
-            if not iso_str:
-                return None
-            try:
-                dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-                return (dt - datetime.now(timezone.utc)).total_seconds()
-            except Exception:
-                return None
-
-        def _is_blank_window(bucket, window_secs):
-            if float(bucket.get("remainingFraction", 0.0)) < 1.0:
-                return False
-            left = _secs_left(bucket.get("resetTime"))
-            return left is not None and abs(left - window_secs) < 180
-
-        groups = quota_data.get("quotaSummary", {}).get("groups", [])
+        groups = quota_summary.get("groups", [])
         for grp in groups:
             is_gemini_grp = "gemini" in (grp.get("displayName") or "").lower()
+            if not is_gemini_grp:
+                continue
             for b in grp.get("buckets", []):
                 bid = (b.get("bucketId") or "").lower()
-                win = (b.get("refreshWindowLabel") or b.get("window") or "").lower()
+                win = (b.get("window") or b.get("refreshWindowLabel") or "").lower()
+                # proto3 JSON omits remainingFraction when it is 0.0 (0% left)
                 rem = b.get("remainingFraction", 0.0)
                 pct_val = round(float(rem) * 100.0, 1)
                 reset_str = format_reset_short(b.get("resetTime"))
-                if bid == "gemini-weekly" or (is_gemini_grp and win == "weekly"):
-                    if not _is_blank_window(b, 7 * 86400):
-                        week_pct, week_reset = pct_val, reset_str
-                elif bid == "gemini-5h" or (is_gemini_grp and win == "5h"):
-                    if not _is_blank_window(b, 5 * 3600):
-                        h5_pct, h5_reset = pct_val, reset_str
-
-        # Query daily-cloudcode-pa as authoritative fallback whenever either bucket is missing/blank.
-        if h5_pct is None or week_pct is None:
-            try:
-                req_m = urllib.request.Request(
-                    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-                    headers={
-                        "Authorization": f"Bearer {access_token}",
-                        "Content-Type": "application/json",
-                        "User-Agent": "antigravity",
-                    },
-                    data=b"{}",
-                )
-                with urllib.request.urlopen(req_m, timeout=4.0) as r:
-                    models = json.loads(r.read().decode("utf-8")).get("models", {})
-                best = None
-                for mid, minfo in models.items():
-                    q = minfo.get("quotaInfo") or {}
-                    if "gemini" not in mid.lower() or mid.startswith("tab_") or not q.get("resetTime"):
-                        continue
-                    frac = float(q.get("remainingFraction", 0.0))
-                    if best is None or frac < best[0]:
-                        best = (frac, q["resetTime"])
-                if best is not None:
-                    frac, rtime = best
-                    pct_val = round(frac * 100.0, 1)
-                    rstr = format_reset_short(rtime)
-                    left = _secs_left(rtime) or 0
-                    if pct_val >= 100.0:
-                        # Both aicode and daily report 100% -> genuinely Full
-                        if week_pct is None:
-                            week_pct, week_reset = 100.0, None
-                        if h5_pct is None:
-                            h5_pct, h5_reset = 100.0, None
-                    elif left > 6 * 3600:
-                        # Reset time is >6h away -> this is the Weekly limit
-                        if week_pct is None:
-                            week_pct, week_reset = pct_val, rstr
-                    else:
-                        # Reset time is <=6h away -> this is the 5h limit
-                        if h5_pct is None:
-                            h5_pct, h5_reset = pct_val, rstr
-            except Exception as e:
-                logging.info("daily fallback failed: %s", e)
+                if "week" in bid or win == "weekly":
+                    week_pct, week_reset = pct_val, reset_str
+                elif "5h" in bid or win == "5h":
+                    h5_pct, h5_reset = pct_val, reset_str
 
         return {
             "email": email,
-            "week": week_pct,
-            "h5": h5_pct,
+            "week": week_pct if week_pct is not None else 100.0,
+            "h5": h5_pct if h5_pct is not None else 100.0,
             "week_reset": week_reset,
             "h5_reset": h5_reset,
         }
