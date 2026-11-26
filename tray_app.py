@@ -255,18 +255,20 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
         h5_reset = None
         from datetime import datetime, timezone
 
+        def _secs_left(iso_str):
+            if not iso_str:
+                return None
+            try:
+                dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+                return (dt - datetime.now(timezone.utc)).total_seconds()
+            except Exception:
+                return None
+
         def _is_blank_window(bucket, window_secs):
-            """aicode returns remainingFraction=1 with resetTime = now + full window when it has
-            NO usage record for this user (usage was routed to the other backend). That is
-            'unknown', not 'Full'."""
             if float(bucket.get("remainingFraction", 0.0)) < 1.0:
                 return False
-            try:
-                dt = datetime.fromisoformat(bucket["resetTime"].replace("Z", "+00:00"))
-                left = (dt - datetime.now(timezone.utc)).total_seconds()
-                return abs(left - window_secs) < 180
-            except Exception:
-                return False
+            left = _secs_left(bucket.get("resetTime"))
+            return left is not None and abs(left - window_secs) < 180
 
         groups = quota_data.get("quotaSummary", {}).get("groups", [])
         for grp in groups:
@@ -274,8 +276,6 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
             for b in grp.get("buckets", []):
                 bid = (b.get("bucketId") or "").lower()
                 win = (b.get("refreshWindowLabel") or b.get("window") or "").lower()
-                # proto3 JSON omits zero-valued fields: a missing remainingFraction means 0% left
-                # (e.g. "You have hit your weekly limit"), NOT "unknown".
                 rem = b.get("remainingFraction", 0.0)
                 pct_val = round(float(rem) * 100.0, 1)
                 reset_str = format_reset_short(b.get("resetTime"))
@@ -286,9 +286,8 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
                     if not _is_blank_window(b, 5 * 3600):
                         h5_pct, h5_reset = pct_val, reset_str
 
-        # Fallback for 5h: Antigravity may route usage through daily-cloudcode-pa, whose per-model
-        # quotaInfo carries the live Gemini 5h-window fraction.
-        if h5_pct is None:
+        # Query daily-cloudcode-pa as authoritative fallback whenever either bucket is missing/blank.
+        if h5_pct is None or week_pct is None:
             try:
                 req_m = urllib.request.Request(
                     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
@@ -309,15 +308,31 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
                     frac = float(q.get("remainingFraction", 0.0))
                     if best is None or frac < best[0]:
                         best = (frac, q["resetTime"])
-                if best and not _is_blank_window({"remainingFraction": best[0], "resetTime": best[1]}, 5 * 3600):
-                    h5_pct = round(best[0] * 100.0, 1)
-                    h5_reset = format_reset_short(best[1])
+                if best is not None:
+                    frac, rtime = best
+                    pct_val = round(frac * 100.0, 1)
+                    rstr = format_reset_short(rtime)
+                    left = _secs_left(rtime) or 0
+                    if pct_val >= 100.0:
+                        # Both aicode and daily report 100% -> genuinely Full
+                        if week_pct is None:
+                            week_pct, week_reset = 100.0, None
+                        if h5_pct is None:
+                            h5_pct, h5_reset = 100.0, None
+                    elif left > 6 * 3600:
+                        # Reset time is >6h away -> this is the Weekly limit
+                        if week_pct is None:
+                            week_pct, week_reset = pct_val, rstr
+                    else:
+                        # Reset time is <=6h away -> this is the 5h limit
+                        if h5_pct is None:
+                            h5_pct, h5_reset = pct_val, rstr
             except Exception as e:
-                logging.info("daily 5h fallback failed: %s", e)
+                logging.info("daily fallback failed: %s", e)
 
         return {
             "email": email,
-            "week": week_pct,  # None = server had no data; caller falls back to last known value
+            "week": week_pct,
             "h5": h5_pct,
             "week_reset": week_reset,
             "h5_reset": h5_reset,
