@@ -189,6 +189,7 @@
     color: #e4e4e7;
     font-variant-numeric: tabular-nums;
   }
+  .usage-row.stale, .confirm-quota-row.stale { opacity: 0.68; }
 
   .empty {
     padding: 20px 14px;
@@ -403,17 +404,17 @@ function makePill(val, resetStr) {
   return `<span class="reset-pill">⏳ ${esc(resetStr)}</span>`;
 }
 
-function row(label, val, resetStr, rowClass = "usage-row") {
+function row(label, val, resetStr, rowClass = "usage-row", stale = false) {
   if (val === null || val === undefined) {
-    return `<div class="${rowClass}"><span>${label}</span><div class="bar-bg"></div>${makePill(null, null)}<span class="pct-val">–</span></div>`;
+    return `<div class="${rowClass}" title="Server has no data for this window yet"><span>${label}</span><div class="bar-bg"></div>${makePill(null, null)}<span class="pct-val">–</span></div>`;
   }
   const v = Math.max(0, Math.min(100, Math.round(val)));
   return `
-    <div class="${rowClass}">
+    <div class="${rowClass}${stale ? " stale" : ""}"${stale ? ' title="Last known value (server returned no fresh data)"' : ""}>
       <span>${label}</span>
       <div class="bar-bg"><div class="bar-fill ${cls(val)}" style="width:${v}%"></div></div>
       ${makePill(val, resetStr)}
-      <span class="pct-val">${v}%</span>
+      <span class="pct-val">${stale ? "~" : ""}${v}%</span>
     </div>`;
 }
 
@@ -431,8 +432,8 @@ function render() {
           </div>
           <span class="acc-status">${a.active ? "Active" : "Click to switch"}</span>
         </div>
-        ${row("Week", a.week, a.week_reset)}
-        ${row("5h", a.h5, a.h5_reset)}
+        ${row("Week", a.week, a.week_reset, "usage-row", a.week_stale)}
+        ${row("5h", a.h5, a.h5_reset, "usage-row", a.h5_stale)}
       </div>`).join("");
   }
   fit();
@@ -494,8 +495,8 @@ function select(i) {
   document.getElementById("cFrom").textContent = cur ? cur.email : "(ไม่มีบัญชีที่ใช้อยู่)";
   document.getElementById("cTo").textContent = to.email;
   document.getElementById("cQuota").innerHTML =
-    row("Week", to.week, to.week_reset, "confirm-quota-row") +
-    row("5h", to.h5, to.h5_reset, "confirm-quota-row");
+    row("Week", to.week, to.week_reset, "confirm-quota-row", to.week_stale) +
+    row("5h", to.h5, to.h5_reset, "confirm-quota-row", to.h5_stale);
   document.getElementById("cNote").style.display = restartOn() ? "block" : "none";
   document.getElementById("confirmOverlay").classList.add("show");
   fit();

@@ -253,6 +253,21 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
         h5_pct = None
         week_reset = None
         h5_reset = None
+        from datetime import datetime, timezone
+
+        def _is_blank_window(bucket, window_secs):
+            """aicode returns remainingFraction=1 with resetTime = now + full window when it has
+            NO usage record for this user (usage was routed to the other backend). That is
+            'unknown', not 'Full'."""
+            if float(bucket.get("remainingFraction", 0.0)) < 1.0:
+                return False
+            try:
+                dt = datetime.fromisoformat(bucket["resetTime"].replace("Z", "+00:00"))
+                left = (dt - datetime.now(timezone.utc)).total_seconds()
+                return abs(left - window_secs) < 180
+            except Exception:
+                return False
+
         groups = quota_data.get("quotaSummary", {}).get("groups", [])
         for grp in groups:
             is_gemini_grp = "gemini" in (grp.get("displayName") or "").lower()
@@ -265,16 +280,45 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
                 pct_val = round(float(rem) * 100.0, 1)
                 reset_str = format_reset_short(b.get("resetTime"))
                 if bid == "gemini-weekly" or (is_gemini_grp and win == "weekly"):
-                    week_pct = pct_val
-                    week_reset = reset_str
+                    if not _is_blank_window(b, 7 * 86400):
+                        week_pct, week_reset = pct_val, reset_str
                 elif bid == "gemini-5h" or (is_gemini_grp and win == "5h"):
-                    h5_pct = pct_val
-                    h5_reset = reset_str
+                    if not _is_blank_window(b, 5 * 3600):
+                        h5_pct, h5_reset = pct_val, reset_str
+
+        # Fallback for 5h: Antigravity may route usage through daily-cloudcode-pa, whose per-model
+        # quotaInfo carries the live Gemini 5h-window fraction.
+        if h5_pct is None:
+            try:
+                req_m = urllib.request.Request(
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "antigravity",
+                    },
+                    data=b"{}",
+                )
+                with urllib.request.urlopen(req_m, timeout=4.0) as r:
+                    models = json.loads(r.read().decode("utf-8")).get("models", {})
+                best = None
+                for mid, minfo in models.items():
+                    q = minfo.get("quotaInfo") or {}
+                    if "gemini" not in mid.lower() or mid.startswith("tab_") or not q.get("resetTime"):
+                        continue
+                    frac = float(q.get("remainingFraction", 0.0))
+                    if best is None or frac < best[0]:
+                        best = (frac, q["resetTime"])
+                if best and not _is_blank_window({"remainingFraction": best[0], "resetTime": best[1]}, 5 * 3600):
+                    h5_pct = round(best[0] * 100.0, 1)
+                    h5_reset = format_reset_short(best[1])
+            except Exception as e:
+                logging.info("daily 5h fallback failed: %s", e)
 
         return {
             "email": email,
-            "week": week_pct if week_pct is not None else 100.0,
-            "h5": h5_pct if h5_pct is not None else 100.0,
+            "week": week_pct,  # None = server had no data; caller falls back to last known value
+            "h5": h5_pct,
             "week_reset": week_reset,
             "h5_reset": h5_reset,
         }
@@ -294,8 +338,29 @@ class Api:
         self._last_blur = 0.0
         self._shown_at = 0.0
         self._ready = threading.Event()
-        self._cache = {}
         self._lock = threading.Lock()
+        self._cache = self._load_cache()
+
+    # Last known quota per account, persisted so a restart does not lose it.
+    _CACHE_PATH = os.path.join(core.ACCOUNTS_DIR, "tray_quota_cache.json")
+
+    def _load_cache(self):
+        import json
+        try:
+            with open(self._CACHE_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _save_cache(self):
+        import json
+        try:
+            with self._lock:
+                data = dict(self._cache)
+            with open(self._CACHE_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logging.info("save cache failed: %s", e)
 
     def _get_hwnd(self) -> int:
         if self._hwnd:
@@ -424,11 +489,19 @@ class Api:
             wk_reset = cached.get("week_reset")
 
             u = fetched_map.get(key)
+            wk_stale = bool(cached.get("week_stale"))
+            h5_stale = bool(cached.get("h5_stale"))
             if u:
-                h5 = u["h5"]
-                wk = u["week"]
-                h5_reset = u.get("h5_reset")
-                wk_reset = u.get("week_reset")
+                # Use a fresh value only when the server actually had data; otherwise keep the
+                # last known value and flag it as stale instead of pretending the bar is full.
+                if u["week"] is not None:
+                    wk, wk_reset, wk_stale = u["week"], u.get("week_reset"), False
+                else:
+                    wk_stale = wk is not None
+                if u["h5"] is not None:
+                    h5, h5_reset, h5_stale = u["h5"], u.get("h5_reset"), False
+                else:
+                    h5_stale = h5 is not None
                 real_email = u.get("email")
                 if real_email and "@" in real_email:
                     email = real_email
@@ -441,6 +514,8 @@ class Api:
                         "week": wk,
                         "h5_reset": h5_reset,
                         "week_reset": wk_reset,
+                        "h5_stale": h5_stale,
+                        "week_stale": wk_stale,
                         "email": email,
                     }
 
@@ -452,7 +527,12 @@ class Api:
                 "week": wk,
                 "h5_reset": h5_reset,
                 "week_reset": wk_reset,
+                "h5_stale": h5_stale,
+                "week_stale": wk_stale,
             })
+
+        if fetch_usage:
+            self._save_cache()
 
         if manifest_dirty:
             try:
