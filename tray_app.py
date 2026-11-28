@@ -18,18 +18,49 @@ import wincred
 
 wincred.patch_core(core)
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+IS_FROZEN = getattr(sys, "frozen", False)
+BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
+HERE = APP_DIR
 APP_NAME = "AntigravityTraySwitcher"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 CSS_WIDTH = 360
 
-LOG = os.path.join(HERE, "tray.log")
-logging.basicConfig(
-    filename=LOG,
-    level=logging.INFO,
-    format="%(asctime)s %(threadName)s %(message)s",
-    encoding="utf-8",
-)
+# Portable accounts folder support: if 'accounts/manifest.json' sits next to the exe, use it directly
+_PORTABLE_ACCOUNTS = os.path.join(APP_DIR, "accounts")
+if os.path.exists(os.path.join(_PORTABLE_ACCOUNTS, "manifest.json")):
+    core.ACCOUNTS_DIR = _PORTABLE_ACCOUNTS
+    core.MANIFEST_PATH = os.path.join(_PORTABLE_ACCOUNTS, "manifest.json")
+
+
+def resolve_token_file(info: dict):
+    """Resolve token_file even if manifest.json was copied from another machine/username."""
+    tf = (info or {}).get("token_file") or ""
+    if tf and os.path.exists(tf):
+        return tf
+    if tf:
+        cand = os.path.join(core.ACCOUNTS_DIR, os.path.basename(tf))
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def _setup_logging():
+    for candidate in (os.path.join(APP_DIR, "tray.log"), os.path.join(os.environ.get("TEMP", "."), "antigravity_tray.log")):
+        try:
+            logging.basicConfig(
+                filename=candidate,
+                level=logging.INFO,
+                format="%(asctime)s %(threadName)s %(message)s",
+                encoding="utf-8",
+            )
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
+LOG = _setup_logging()
 sys.excepthook = lambda t, v, tb: logging.error("UNCAUGHT\n" + "".join(traceback.format_exception(t, v, tb)))
 threading.excepthook = lambda a: logging.error("THREAD\n" + "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
 
@@ -143,8 +174,10 @@ def msgbox(text, title="Antigravity Switcher", yesno=False):
 
 
 def startup_cmd():
+    if IS_FROZEN:
+        return f'"{sys.executable}" --autostart'
     pw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    return f'"{pw if os.path.exists(pw) else sys.executable}" "{os.path.join(HERE, "tray_app.py")}" --autostart'
+    return f'"{pw if os.path.exists(pw) else sys.executable}" "{os.path.join(APP_DIR, "tray_app.py")}" --autostart'
 
 
 def autostart_enabled():
@@ -433,8 +466,8 @@ class Api:
 
         tokens = {}
         for key, info in items:
-            tf = info.get("token_file")
-            if tf and os.path.exists(tf):
+            tf = resolve_token_file(info)
+            if tf:
                 with open(tf, "r", encoding="utf-8") as f:
                     tokens[key] = f.read().strip()
             else:
@@ -527,8 +560,8 @@ class Api:
 
     def _switch(self, key, restart):
         m = core.load_manifest()
-        tf = m.get(key, {}).get("token_file")
-        if not tf or not os.path.exists(tf):
+        tf = resolve_token_file(m.get(key))
+        if not tf:
             msgbox(f"ไม่พบไฟล์ Token ของบัญชี '{key}'")
             return
         with open(tf, "r", encoding="utf-8") as f:
@@ -569,9 +602,10 @@ class Api:
             curr = core.get_current_keychain_token()
             m = core.load_manifest()
             saved = {
-                open(v["token_file"], encoding="utf-8").read().strip()
+                open(tf, encoding="utf-8").read().strip()
                 for v in m.values()
-                if v.get("token_file") and os.path.exists(v["token_file"])
+                for tf in [resolve_token_file(v)]
+                if tf
             }
             if curr and curr not in saved and msgbox("บัญชีที่ใช้อยู่ยังไม่ได้บันทึก\nต้องการบันทึกก่อนไหม?", yesno=True):
                 core.save_current_account()
@@ -605,11 +639,19 @@ class Api:
 def kill_previous_instances():
     """Ensure any stale/background instance is terminated so this desktop launch takes over cleanly."""
     my_pid = os.getpid()
-    ps_cmd = (
-        f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {my_pid} -and "
-        f"$_.Name -match '^pythonw?\\.exe$' -and $_.CommandLine -match 'tray_app\\.py' }} | "
-        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-    )
+    if IS_FROZEN:
+        exe_name = os.path.basename(sys.executable)
+        ps_cmd = (
+            f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {my_pid} -and "
+            f"$_.Name -eq '{exe_name}' }} | "
+            f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        )
+    else:
+        ps_cmd = (
+            f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {my_pid} -and "
+            f"$_.Name -match '^pythonw?\\.exe$' -and $_.CommandLine -match 'tray_app\\.py' }} | "
+            f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        )
     try:
         subprocess.run(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
@@ -623,9 +665,9 @@ def kill_previous_instances():
 
 def main():
     kill_previous_instances()
-    logging.info("start pid=%s argv=%s", os.getpid(), sys.argv)
+    logging.info("start pid=%s frozen=%s argv=%s", os.getpid(), IS_FROZEN, sys.argv)
     api = Api()
-    html_path = os.path.join(HERE, "tray_ui.html")
+    html_path = os.path.join(BUNDLE_DIR, "tray_ui.html")
 
     # Pre-warm usage cache in background immediately so first click is instant
     threading.Thread(target=lambda: api.get_accounts(fetch_usage=True), daemon=True).start()
