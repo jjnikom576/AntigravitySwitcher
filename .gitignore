@@ -47,3 +47,6 @@ dist/
 *.spec
 app_icon.ico
 
+
+tray_quota_cache.json
+
