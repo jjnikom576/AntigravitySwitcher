@@ -663,6 +663,71 @@ def kill_previous_instances():
         pass
 
 
+def _start_tray_watchdog(icon):
+    """Keep the Windows tray icon alive across RDP disconnect/reconnect, console switch,
+    and Explorer taskbar rebuilds where WM_TASKBARCREATED is not always broadcast."""
+    def _loop():
+        from pystray._util import win32 as pw32
+
+        wtsapi32 = ctypes.windll.wtsapi32
+        WTS_CURRENT_SERVER_HANDLE = ctypes.c_void_p(0)
+        WTS_CURRENT_SESSION = ctypes.c_uint32(0xFFFFFFFF)
+        WTSConnectState = 8  # WTSActive=0, WTSConnected=1, WTSDisconnected=4
+
+        def _get_connect_state():
+            buf = ctypes.c_void_p()
+            size = ctypes.c_uint32()
+            if wtsapi32.WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSConnectState,
+                ctypes.byref(buf), ctypes.byref(size),
+            ):
+                try:
+                    return ctypes.cast(buf, ctypes.POINTER(ctypes.c_int)).contents.value
+                finally:
+                    wtsapi32.WTSFreeMemory(buf)
+            return None
+
+        last_state = _get_connect_state()
+        while True:
+            time.sleep(8.0)
+            try:
+                if not getattr(icon, "_running", True) or not getattr(icon, "visible", False):
+                    continue
+                hwnd = getattr(icon, "_hwnd", None)
+                if not hwnd:
+                    continue
+
+                # 1. Re-register cleanly whenever session transitions back to Active (e.g. after RDP/unlock)
+                cur_state = _get_connect_state()
+                state_reconnected = (cur_state == 0 and last_state is not None and last_state != 0)
+                last_state = cur_state
+
+                # 2. Probe whether Explorer still has our icon (NIM_MODIFY returns 0 if dropped)
+                nid = pw32.NOTIFYICONDATAW(
+                    cbSize=ctypes.sizeof(pw32.NOTIFYICONDATAW),
+                    hWnd=hwnd,
+                    hID=id(icon),
+                    uFlags=0,
+                )
+                exists = bool(pw32.Shell_NotifyIcon(pw32.NIM_MODIFY, nid))
+
+                if state_reconnected or not exists:
+                    logging.info(
+                        "tray watchdog: re-registering icon (reconnected=%s, exists=%s)",
+                        state_reconnected, exists,
+                    )
+                    try:
+                        pw32.Shell_NotifyIcon(pw32.NIM_DELETE, nid)
+                    except Exception:
+                        pass
+                    time.sleep(0.3)
+                    icon._show()
+            except Exception as e:
+                logging.warning("tray watchdog error: %s", e)
+
+    threading.Thread(target=_loop, name="TrayWatchdog", daemon=True).start()
+
+
 def main():
     kill_previous_instances()
     logging.info("start pid=%s frozen=%s argv=%s", os.getpid(), IS_FROZEN, sys.argv)
@@ -706,6 +771,7 @@ def main():
         ),
     )
     api._icon.run_detached()
+    _start_tray_watchdog(api._icon)
     logging.info("tray icon started")
 
     def on_start():
