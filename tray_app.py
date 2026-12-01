@@ -220,13 +220,13 @@ def format_reset_short(iso_str: str):
 
 
 def _get_antigravity_user_agent() -> str:
-    """Build versioned User-Agent (e.g. 'antigravity/2.35.2 windows/amd64') required by
+    """Build versioned User-Agent (e.g. 'antigravity/hub/2.36.0 windows/amd64') required by
     daily-cloudcode-pa retrieveUserQuotaSummary to include the 'Gemini Models' quota group."""
     import json
     pkg_candidates = [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity", "resources", "app", "package.json"),
     ]
-    ver = "2.35.2"
+    ver = "2.36.0"
     for p in pkg_candidates:
         if os.path.exists(p):
             try:
@@ -235,7 +235,7 @@ def _get_antigravity_user_agent() -> str:
                 break
             except Exception:
                 pass
-    return f"antigravity/{ver} windows/amd64"
+    return f"antigravity/hub/{ver} windows/amd64"
 
 
 ANTIGRAVITY_UA = _get_antigravity_user_agent()
