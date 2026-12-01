@@ -328,10 +328,57 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
                 elif "5h" in bid or win == "5h":
                     h5_pct, h5_reset = pct_val, reset_str
 
+        # Fallback: when retrieveUserQuotaSummary omits the 'Gemini Models' group (e.g. after
+        # server/version routing changes), query fetchAvailableModels for the active Gemini quota.
+        if week_pct is None or h5_pct is None:
+            try:
+                req_m = urllib.request.Request(
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
+                        "User-Agent": ANTIGRAVITY_UA,
+                    },
+                    data=b"{}",
+                )
+                with urllib.request.urlopen(req_m, timeout=4.5) as r:
+                    models = json.loads(r.read().decode("utf-8")).get("models", {})
+                best = None
+                for mid, minfo in models.items():
+                    q = minfo.get("quotaInfo") or {}
+                    if "gemini" not in mid.lower() or mid.startswith("tab_") or not q.get("resetTime"):
+                        continue
+                    frac = float(q.get("remainingFraction", 0.0))
+                    if best is None or frac < best[0]:
+                        best = (frac, q["resetTime"])
+                if best is not None:
+                    frac, rtime = best
+                    pct_val = round(frac * 100.0, 1)
+                    rstr = format_reset_short(rtime)
+                    from datetime import datetime, timezone
+                    try:
+                        dt = datetime.fromisoformat(rtime.replace("Z", "+00:00"))
+                        left = (dt - datetime.now(timezone.utc)).total_seconds()
+                    except Exception:
+                        left = 0
+                    if pct_val >= 100.0:
+                        if week_pct is None:
+                            week_pct, week_reset = 100.0, None
+                        if h5_pct is None:
+                            h5_pct, h5_reset = 100.0, None
+                    elif left > 6 * 3600:
+                        if week_pct is None:
+                            week_pct, week_reset = pct_val, rstr
+                    else:
+                        if h5_pct is None:
+                            h5_pct, h5_reset = pct_val, rstr
+            except Exception as e:
+                logging.info("fetchAvailableModels fallback failed: %s", e)
+
         return {
             "email": email,
-            "week": week_pct if week_pct is not None else 100.0,
-            "h5": h5_pct if h5_pct is not None else 100.0,
+            "week": week_pct,
+            "h5": h5_pct,
             "week_reset": week_reset,
             "h5_reset": h5_reset,
         }
