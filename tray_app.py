@@ -403,6 +403,32 @@ class Api:
 
     # Last known quota per account, persisted so a restart does not lose it.
     _CACHE_PATH = os.path.join(core.ACCOUNTS_DIR, "tray_quota_cache.json")
+    _SETTINGS_PATH = os.path.join(core.ACCOUNTS_DIR, "tray_settings.json")
+
+    def _load_settings(self):
+        import json
+        try:
+            with open(self._SETTINGS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _save_settings(self, data):
+        import json
+        try:
+            with open(self._SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logging.info("save settings failed: %s", e)
+
+    def get_hide_emails(self):
+        return bool(self._load_settings().get("hide_emails", False))
+
+    def set_hide_emails(self, enabled):
+        s = self._load_settings()
+        s["hide_emails"] = bool(enabled)
+        self._save_settings(s)
+        return bool(s["hide_emails"])
 
     def _load_cache(self):
         import json
@@ -444,9 +470,11 @@ class Api:
         u32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
 
         phys_w = int(round(CSS_WIDTH * scale))
-        phys_h = int(round(self._css_height * scale))
         margin_x = int(round(12 * scale))
         margin_y = int(round(10 * scale))
+        work_h = max(240, rect.bottom - rect.top)
+        max_phys_h = max(int(round(220 * scale)), work_h - margin_y * 2)
+        phys_h = min(int(round(self._css_height * scale)), max_phys_h)
 
         x = rect.right - phys_w - margin_x
         y = rect.bottom - phys_h - margin_y

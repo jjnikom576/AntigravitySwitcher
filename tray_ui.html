@@ -20,6 +20,7 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 360px;
+    height: 100%;
     background: var(--tray-bg);
     color: var(--text-main);
     font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -30,13 +31,15 @@
   .tray-container {
     position: relative;
     width: 360px;
+    height: 100vh;
     background: var(--tray-bg);
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    overflow: hidden;
   }
 
   .tray-header {
+    flex-shrink: 0;
     padding: 12px 14px;
     display: flex;
     align-items: center;
@@ -72,14 +75,26 @@
   .refresh-btn.spin { animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Account List */
+  /* Scrollable Account List for RDP / small screens */
   .account-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
     padding: 8px;
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
+  .account-list::-webkit-scrollbar { width: 6px; }
+  .account-list::-webkit-scrollbar-track { background: transparent; }
+  .account-list::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+  }
+  .account-list::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+
   .account-item {
+    flex-shrink: 0;
     padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid transparent;
@@ -109,6 +124,10 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: 230px;
+  }
+  .acc-email.masked {
+    letter-spacing: 0.2px;
+    color: #e4e4e7;
   }
   .check {
     color: var(--accent);
@@ -199,14 +218,15 @@
     line-height: 1.5;
   }
 
-  /* Footer Settings */
+  /* Pinned Footer Settings */
   .tray-footer {
+    flex-shrink: 0;
     border-top: 1px solid var(--tray-border);
     padding: 10px 14px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    background: rgba(0, 0, 0, 0.22);
+    gap: 7px;
+    background: rgba(0, 0, 0, 0.24);
   }
   .toggle-row {
     display: flex;
@@ -214,6 +234,20 @@
     justify-content: space-between;
     font-size: 12px;
     color: var(--text-main);
+  }
+  .checkbox-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-main);
+    cursor: pointer;
+  }
+  .checkbox-label input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--accent);
+    cursor: pointer;
   }
   .switch {
     position: relative;
@@ -242,7 +276,7 @@
   .footer-actions {
     display: flex;
     justify-content: space-between;
-    padding-top: 6px;
+    padding-top: 5px;
     border-top: 1px solid rgba(255, 255, 255, 0.06);
     font-size: 12px;
     color: var(--text-muted);
@@ -254,7 +288,7 @@
   .confirm-overlay {
     position: absolute;
     inset: 0;
-    background: rgba(0, 0, 0, 0.62);
+    background: rgba(0, 0, 0, 0.65);
     backdrop-filter: blur(3px);
     display: flex;
     align-items: center;
@@ -335,18 +369,21 @@
 </head>
 <body>
 <div id="root" class="tray-container">
-  <div>
-    <div class="tray-header">
-      <div class="tray-title">
-        <span>⚡ Antigravity Switcher</span>
-        <span class="badge">Gemini</span>
-      </div>
-      <button id="refreshBtn" class="refresh-btn" title="Refresh Usage" onclick="refresh()">↻</button>
+  <div class="tray-header">
+    <div class="tray-title">
+      <span>⚡ Antigravity Switcher</span>
+      <span class="badge">Gemini</span>
     </div>
-    <div id="accountList" class="account-list"></div>
+    <button id="refreshBtn" class="refresh-btn" title="Refresh Usage" onclick="refresh()">↻</button>
   </div>
 
+  <div id="accountList" class="account-list"></div>
+
   <div class="tray-footer">
+    <label class="checkbox-label">
+      <span>🙈 Hide account email (Account #1, #2...)</span>
+      <input type="checkbox" id="hideEmailChk" onchange="toggleHideEmail()" />
+    </label>
     <div class="toggle-row">
       <span>🚀 Auto-start with Windows</span>
       <div id="autoStart" class="switch" onclick="toggleAuto()"></div>
@@ -383,10 +420,15 @@
 let accounts = [];
 let pendingIdx = null;
 let apiReady = false;
+let hideEmails = false;
 
 const cls = p => p >= 50 ? "fill-green" : p >= 25 ? "fill-yellow" : "fill-red";
 const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const restartOn = () => document.getElementById("autoRestart").classList.contains("on");
+
+function displayName(acc, idx) {
+  return hideEmails ? `Account #${idx + 1}` : acc.email;
+}
 
 function makePill(val, resetStr) {
   if (val === null || val === undefined) {
@@ -426,9 +468,9 @@ function render() {
     list.innerHTML = accounts.map((a, i) => `
       <div class="account-item${a.active ? " active" : ""}" onclick="select(${i})">
         <div class="acc-top">
-          <div class="acc-email">
+          <div class="acc-email${hideEmails ? " masked" : ""}">
             ${a.active ? '<span class="check">✓</span>' : '<span style="width:12px;display:inline-block;flex-shrink:0"></span>'}
-            <span>${esc(a.email)}</span>
+            <span>${esc(displayName(a, i))}</span>
           </div>
           <span class="acc-status">${a.active ? "Active" : "Click to switch"}</span>
         </div>
@@ -442,16 +484,14 @@ function render() {
 function fit() {
   if (!apiReady) return;
   requestAnimationFrame(() => {
-    const root = document.getElementById("root");
+    const headerH = document.querySelector(".tray-header").offsetHeight;
+    const list = document.getElementById("accountList");
+    const footerH = document.querySelector(".tray-footer").offsetHeight;
+    let h = headerH + list.scrollHeight + footerH + 2;
     const overlay = document.getElementById("confirmOverlay");
-    root.style.minHeight = "";
-    let h = root.offsetHeight;
     if (overlay.classList.contains("show")) {
       const boxH = document.getElementById("confirmBox").offsetHeight + 32;
-      if (boxH > h) {
-        root.style.minHeight = boxH + "px";
-        h = boxH;
-      }
+      if (boxH > h) h = boxH;
     }
     pywebview.api.resize(h);
   });
@@ -490,10 +530,10 @@ async function refresh() {
 function select(i) {
   if (!accounts[i] || accounts[i].active) return;
   pendingIdx = i;
-  const cur = accounts.find(a => a.active);
+  const curIdx = accounts.findIndex(a => a.active);
   const to = accounts[i];
-  document.getElementById("cFrom").textContent = cur ? cur.email : "(ไม่มีบัญชีที่ใช้อยู่)";
-  document.getElementById("cTo").textContent = to.email;
+  document.getElementById("cFrom").textContent = curIdx >= 0 ? displayName(accounts[curIdx], curIdx) : "(ไม่มีบัญชีที่ใช้อยู่)";
+  document.getElementById("cTo").textContent = displayName(to, i);
   document.getElementById("cQuota").innerHTML =
     row("Week", to.week, to.week_reset, "confirm-quota-row", to.week_stale) +
     row("5h", to.h5, to.h5_reset, "confirm-quota-row", to.h5_stale);
@@ -521,6 +561,13 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter") doSwitch();
 });
 
+async function toggleHideEmail() {
+  const chk = document.getElementById("hideEmailChk");
+  hideEmails = await pywebview.api.set_hide_emails(chk.checked);
+  chk.checked = hideEmails;
+  render();
+}
+
 async function toggleAuto() {
   const el = document.getElementById("autoStart");
   el.classList.toggle("on", await pywebview.api.set_autostart(!el.classList.contains("on")));
@@ -537,6 +584,8 @@ window.addEventListener("blur", () => {
 window.onShow = async () => {
   if (!apiReady) return;
   closeConfirm();
+  hideEmails = await pywebview.api.get_hide_emails();
+  document.getElementById("hideEmailChk").checked = hideEmails;
   document.getElementById("autoStart").classList.toggle("on", await pywebview.api.get_autostart());
   await loadFastAndLive();
 };
