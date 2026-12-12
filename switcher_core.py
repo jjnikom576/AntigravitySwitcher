@@ -1144,9 +1144,12 @@ def save_current_account(custom_label=None):
     
     email = extract_email_from_token(token)
     if not email:
-        email = ui_input("Save Account", "Enter email or name for this account:", default_val="my-account@gmail.com")
-        if not email:
-            return False
+        if custom_label:
+            email = custom_label
+        else:
+            email = ui_input("Save Account", "Enter email or name for this account:", default_val="my-account@gmail.com")
+            if not email:
+                return False
 
     key = custom_label if custom_label else email
     token_file = os.path.join(ACCOUNTS_DIR, f"{key.replace('/', '_')}.token")

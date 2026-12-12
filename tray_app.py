@@ -45,6 +45,26 @@ def resolve_token_file(info: dict):
     return None
 
 
+def _extract_refresh_token(tok: str) -> str:
+    """Extract the stable OAuth refresh_token from a saved or live credential blob."""
+    if not tok:
+        return ""
+    import base64
+    import json
+
+    try:
+        raw = base64.b64decode(tok[len(wincred.PREFIX):]).decode("utf-8") if tok.startswith(wincred.PREFIX) else tok
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return ""
+        inner = data.get("token")
+        if isinstance(inner, dict) and inner.get("refresh_token"):
+            return str(inner["refresh_token"])
+        return str(data.get("refresh_token") or "")
+    except Exception:
+        return ""
+
+
 def _setup_logging():
     for candidate in (os.path.join(APP_DIR, "tray.log"), os.path.join(os.environ.get("TEMP", "."), "antigravity_tray.log")):
         try:
@@ -536,6 +556,7 @@ class Api:
 
         manifest = core.load_manifest()
         current = core.get_current_keychain_token()
+        current_rt = _extract_refresh_token(current)
         current_email = (core.extract_email_from_token(current) or "").strip().lower() if current else ""
         manifest_dirty = False
         items = list(manifest.items())
@@ -608,10 +629,12 @@ class Api:
                         "email": email,
                     }
 
+            tok_rt = _extract_refresh_token(tok)
             is_active = bool(
                 current
                 and (
                     tok == current
+                    or (current_rt and tok_rt and tok_rt == current_rt)
                     or (current_email and email and email.strip().lower() == current_email)
                 )
             )
@@ -649,7 +672,10 @@ class Api:
             return
         with open(tf, "r", encoding="utf-8") as f:
             tok = f.read().strip()
-        if tok == core.get_current_keychain_token():
+        curr_now = core.get_current_keychain_token()
+        curr_rt = _extract_refresh_token(curr_now)
+        tok_rt = _extract_refresh_token(tok)
+        if tok == curr_now or (curr_rt and tok_rt and curr_rt == tok_rt):
             logging.info("switch: %s already active, skipping", key)
             return
         ok, err = core.set_keychain_token(tok)
@@ -683,6 +709,7 @@ class Api:
     def _add_wizard(self):
         try:
             curr = core.get_current_keychain_token()
+            curr_rt = _extract_refresh_token(curr)
             m = core.load_manifest()
             saved = {
                 open(tf, encoding="utf-8").read().strip()
@@ -690,8 +717,14 @@ class Api:
                 for tf in [resolve_token_file(v)]
                 if tf
             }
-            if curr and curr not in saved and msgbox("บัญชีที่ใช้อยู่ยังไม่ได้บันทึก\nต้องการบันทึกก่อนไหม?", yesno=True):
-                core.save_current_account()
+            saved_rts = {_extract_refresh_token(t) for t in saved} - {""}
+            already_saved = bool(curr and (curr in saved or (curr_rt and curr_rt in saved_rts)))
+            if curr and not already_saved and msgbox("บัญชีที่ใช้อยู่ยังไม่ได้บันทึก\nต้องการบันทึกก่อนไหม?", yesno=True):
+                curr_label = core.extract_email_from_token(curr)
+                if not curr_label:
+                    q_curr = fetch_gemini_quota_only(curr)
+                    curr_label = (q_curr or {}).get("email") or f"Account {len(m) + 1}"
+                core.save_current_account(custom_label=curr_label)
             if not msgbox("Antigravity จะ Restart ในโหมด Login\nให้ล็อกอินด้วย Gmail ใหม่ แล้วกลับมากด Yes\n\nเริ่มเลยไหม?", yesno=True):
                 return
             core.delete_keychain_token()
@@ -700,9 +733,19 @@ class Api:
                 if not msgbox("ล็อกอินใน Antigravity เสร็จแล้วใช่ไหม?\nกด Yes เพื่อบันทึกบัญชีนี้ (No = ยกเลิก)", yesno=True):
                     return
                 tok = core.get_current_keychain_token()
-                if tok and tok != curr:
-                    email = core.extract_email_from_token(tok) or f"Account {len(core.load_manifest()) + 1}"
-                    core.save_current_account(custom_label=email)
+                tok_rt = _extract_refresh_token(tok)
+                is_new = bool(tok and tok != curr and (not curr_rt or tok_rt != curr_rt))
+                if is_new:
+                    email = core.extract_email_from_token(tok)
+                    if not email:
+                        q_new = fetch_gemini_quota_only(tok)
+                        email = (q_new or {}).get("email")
+                    if not email:
+                        email = f"Account {len(core.load_manifest()) + 1}"
+                    ok = core.save_current_account(custom_label=email)
+                    if not ok:
+                        msgbox(f"บันทึกบัญชี '{email}' ไม่สำเร็จ")
+                        return
                     self.get_accounts(fetch_usage=True)
                     msgbox(f"บันทึกบัญชี '{email}' เรียบร้อยแล้ว!")
                     return
