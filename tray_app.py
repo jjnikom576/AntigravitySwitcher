@@ -246,7 +246,7 @@ def _get_antigravity_user_agent() -> str:
     pkg_candidates = [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity", "resources", "app", "package.json"),
     ]
-    ver = "2.36.0"
+    ver = "2.40.0"
     for p in pkg_candidates:
         if os.path.exists(p):
             try:
@@ -590,11 +590,22 @@ class Api:
             else:
                 tokens[key] = ""
 
+        # For the currently active account, prefer the live token from Windows Credential Manager
+        # so accounts on the new unified OAuth client still have a fresh access_token.
+        live_tokens = dict(tokens)
+        if current:
+            for key, info in items:
+                tok = tokens.get(key, "")
+                tok_rt = _extract_refresh_token(tok)
+                em = (info.get("email") or key or "").strip().lower()
+                if tok == current or (current_rt and tok_rt and tok_rt == current_rt) or (current_email and em == current_email):
+                    live_tokens[key] = current
+
         fetched_map = {}
         if fetch_usage and items:
             def _fetch_one(kv):
                 k, inf = kv
-                tok = tokens.get(k, "")
+                tok = live_tokens.get(k, "")
                 if not tok:
                     return k, None
                 with self._lock:
