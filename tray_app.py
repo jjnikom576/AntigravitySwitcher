@@ -65,6 +65,171 @@ def _extract_refresh_token(tok: str) -> str:
         return ""
 
 
+_LIVE_EMAIL_CACHE = {}
+
+
+def _resolve_live_email(current_tok: str, current_rt: str) -> str:
+    """Resolve email for the live credential even when id_token_email is omitted."""
+    if not current_tok:
+        return ""
+    em = (core.extract_email_from_token(current_tok) or "").strip().lower()
+    if em:
+        return em
+    if current_rt and current_rt in _LIVE_EMAIL_CACHE:
+        return _LIVE_EMAIL_CACHE[current_rt]
+    import base64
+    import json
+    import urllib.request
+
+    try:
+        raw = (
+            base64.b64decode(current_tok[len(wincred.PREFIX):]).decode("utf-8")
+            if current_tok.startswith(wincred.PREFIX)
+            else current_tok
+        )
+        at = ((json.loads(raw) or {}).get("token") or {}).get("access_token")
+        if at:
+            req = urllib.request.Request(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {at}"},
+            )
+            with urllib.request.urlopen(req, timeout=2.5) as r:
+                em = (json.loads(r.read().decode("utf-8")).get("email") or "").strip().lower()
+                if em and current_rt:
+                    _LIVE_EMAIL_CACHE[current_rt] = em
+                return em
+    except Exception:
+        pass
+    return ""
+
+
+def _oauth_browser_login(timeout_sec: int = 180):
+    """Authenticate a Google account in the default browser using core.OAUTH_CLIENT_ID
+    so retrieveUserQuotaSummary returns true Gemini Weekly & 5h buckets."""
+    import base64
+    from datetime import datetime, timedelta, timezone
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
+    import secrets
+    import urllib.parse
+    import urllib.request
+    import webbrowser
+
+    state = secrets.token_urlsafe(16)
+    result = {"code": None, "error": None}
+
+    class _CallbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/oauth-callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            if (qs.get("state") or [""])[0] != state:
+                result["error"] = "OAuth state mismatch"
+            elif "error" in qs:
+                result["error"] = (qs.get("error") or ["OAuth error"])[0]
+            else:
+                result["code"] = (qs.get("code") or [None])[0]
+            ok_html = (
+                "<html><body style='font-family:sans-serif;background:#18181b;color:#f4f4f5;"
+                "display:flex;align-items:center;justify-content:center;height:100vh;margin:0'>"
+                "<div style='text-align:center'><h2>Antigravity Switcher</h2>"
+                "<p>Login completed. You can close this tab now.</p></div></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(ok_html)))
+            self.end_headers()
+            self.wfile.write(ok_html)
+
+    server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    server.timeout = 1.0
+    port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{port}/oauth-callback"
+    scopes = (
+        "email profile openid "
+        "https://www.googleapis.com/auth/aicode "
+        "https://www.googleapis.com/auth/cclog "
+        "https://www.googleapis.com/auth/cloud-platform "
+        "https://www.googleapis.com/auth/experimentsandconfigs "
+        "https://www.googleapis.com/auth/userinfo.email "
+        "https://www.googleapis.com/auth/userinfo.profile"
+    )
+    auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(
+        {
+            "client_id": core.OAUTH_CLIENT_ID,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": scopes,
+            "access_type": "offline",
+            "prompt": "select_account consent",
+            "state": state,
+        }
+    )
+
+    webbrowser.open(auth_url)
+    deadline = time.time() + timeout_sec
+    try:
+        while time.time() < deadline and not result["code"] and not result["error"]:
+            server.handle_request()
+    finally:
+        server.server_close()
+
+    if result["error"]:
+        return None, None, f"OAuth error: {result['error']}"
+    if not result["code"]:
+        return None, None, "Timed out waiting for browser login"
+
+    token_params = urllib.parse.urlencode(
+        {
+            "client_id": core.OAUTH_CLIENT_ID,
+            "client_secret": core.OAUTH_CLIENT_SECRET,
+            "code": result["code"],
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect_uri,
+        }
+    ).encode("utf-8")
+    req_tok = urllib.request.Request("https://oauth2.googleapis.com/token", data=token_params)
+    with urllib.request.urlopen(req_tok, timeout=10) as resp:
+        tok_resp = json.loads(resp.read().decode("utf-8"))
+
+    access_token = tok_resp.get("access_token")
+    refresh_token = tok_resp.get("refresh_token")
+    expires_in = int(tok_resp.get("expires_in") or 3600)
+    if not access_token or not refresh_token:
+        return None, None, "Missing access_token or refresh_token from Google"
+
+    req_user = urllib.request.Request(
+        "https://www.googleapis.com/oauth2/v3/userinfo",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    with urllib.request.urlopen(req_user, timeout=8) as resp_u:
+        email = (json.loads(resp_u.read().decode("utf-8")).get("email") or "").strip()
+    if not email:
+        return None, None, "Could not retrieve account email"
+
+    expiry_iso = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {
+        "token": {
+            "access_token": access_token,
+            "token_type": tok_resp.get("token_type") or "Bearer",
+            "refresh_token": refresh_token,
+            "expiry": expiry_iso,
+        },
+        "id_token_email": email,
+        "auth_method": "consumer",
+        "unified": True,
+        "writer_id": "antigravity-switcher",
+    }
+    encoded = wincred.PREFIX + base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    return email, encoded, ""
+
+
 def _setup_logging():
     for candidate in (os.path.join(APP_DIR, "tray.log"), os.path.join(os.environ.get("TEMP", "."), "antigravity_tray.log")):
         try:
@@ -577,7 +742,7 @@ class Api:
         manifest = core.load_manifest()
         current = core.get_current_keychain_token()
         current_rt = _extract_refresh_token(current)
-        current_email = (core.extract_email_from_token(current) or "").strip().lower() if current else ""
+        current_email = _resolve_live_email(current, current_rt)
         manifest_dirty = False
         items = list(manifest.items())
 
@@ -590,15 +755,13 @@ class Api:
             else:
                 tokens[key] = ""
 
-        # For the currently active account, prefer the live token from Windows Credential Manager
-        # so accounts on the new unified OAuth client still have a fresh access_token.
+        # Substitute live token ONLY when it shares the exact same refresh_token, so a saved
+        # quota-capable token is never masked by a unified-client token lacking quota groups.
         live_tokens = dict(tokens)
-        if current:
+        if current and current_rt:
             for key, info in items:
                 tok = tokens.get(key, "")
-                tok_rt = _extract_refresh_token(tok)
-                em = (info.get("email") or key or "").strip().lower()
-                if tok == current or (current_rt and tok_rt and tok_rt == current_rt) or (current_email and em == current_email):
+                if tok == current or _extract_refresh_token(tok) == current_rt:
                     live_tokens[key] = current
 
         fetched_map = {}
@@ -739,48 +902,39 @@ class Api:
 
     def _add_wizard(self):
         try:
-            curr = core.get_current_keychain_token()
-            curr_rt = _extract_refresh_token(curr)
-            m = core.load_manifest()
-            saved = {
-                open(tf, encoding="utf-8").read().strip()
-                for v in m.values()
-                for tf in [resolve_token_file(v)]
-                if tf
-            }
-            saved_rts = {_extract_refresh_token(t) for t in saved} - {""}
-            already_saved = bool(curr and (curr in saved or (curr_rt and curr_rt in saved_rts)))
-            if curr and not already_saved and msgbox("บัญชีที่ใช้อยู่ยังไม่ได้บันทึก\nต้องการบันทึกก่อนไหม?", yesno=True):
-                curr_label = core.extract_email_from_token(curr)
-                if not curr_label:
-                    q_curr = fetch_gemini_quota_only(curr)
-                    curr_label = (q_curr or {}).get("email") or f"Account {len(m) + 1}"
-                core.save_current_account(custom_label=curr_label)
-            if not msgbox("Antigravity จะ Restart ในโหมด Login\nให้ล็อกอินด้วย Gmail ใหม่ แล้วกลับมากด Yes\n\nเริ่มเลยไหม?", yesno=True):
+            if not msgbox(
+                "ระบบจะเปิด Browser ให้ล็อกอิน Gmail ที่ต้องการเพิ่ม (หรืออัปเดต Token ให้แสดงโควตา % จริง)\n"
+                "โดยไม่ปิด Antigravity และไม่กระทบบัญชีเดิม\n\nเปิด Browser เลยไหม?",
+                yesno=True,
+            ):
                 return
-            core.delete_keychain_token()
-            core.restart_antigravity()
-            while True:
-                if not msgbox("ล็อกอินใน Antigravity เสร็จแล้วใช่ไหม?\nกด Yes เพื่อบันทึกบัญชีนี้ (No = ยกเลิก)", yesno=True):
-                    return
-                tok = core.get_current_keychain_token()
-                tok_rt = _extract_refresh_token(tok)
-                is_new = bool(tok and tok != curr and (not curr_rt or tok_rt != curr_rt))
-                if is_new:
-                    email = core.extract_email_from_token(tok)
-                    if not email:
-                        q_new = fetch_gemini_quota_only(tok)
-                        email = (q_new or {}).get("email")
-                    if not email:
-                        email = f"Account {len(core.load_manifest()) + 1}"
-                    ok = core.save_current_account(custom_label=email)
-                    if not ok:
-                        msgbox(f"บันทึกบัญชี '{email}' ไม่สำเร็จ")
-                        return
-                    self.get_accounts(fetch_usage=True)
-                    msgbox(f"บันทึกบัญชี '{email}' เรียบร้อยแล้ว!")
-                    return
-                msgbox("ยังไม่พบการ Login ใหม่ กรุณาล็อกอินใน Antigravity ให้เสร็จแล้วลองอีกครั้ง")
+            email, encoded_tok, err = _oauth_browser_login()
+            if err or not email or not encoded_tok:
+                msgbox(f"เพิ่มบัญชีไม่สำเร็จ: {err or 'Unknown error'}")
+                return
+
+            os.makedirs(core.ACCOUNTS_DIR, exist_ok=True)
+            token_file = os.path.join(core.ACCOUNTS_DIR, f"{email.replace('/', '_')}.token")
+            with open(token_file, "w", encoding="utf-8") as f:
+                f.write(encoded_tok)
+
+            manifest = core.load_manifest()
+            # Update existing entry matching this email if present, otherwise add under email key.
+            target_key = email
+            for k, v in manifest.items():
+                if (v.get("email") or k).strip().lower() == email.lower():
+                    target_key = k
+                    break
+            manifest[target_key] = {
+                "label": target_key,
+                "email": email,
+                "token_file": token_file,
+                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            core.save_manifest(manifest)
+
+            self.get_accounts(fetch_usage=True)
+            msgbox(f"บันทึกบัญชี '{email}' เรียบร้อยแล้ว! (โควตา Weekly & 5h พร้อมใช้งาน)")
         except Exception as e:
             msgbox(f"Add Account error: {e}")
 
