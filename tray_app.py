@@ -348,6 +348,26 @@ def fetch_gemini_quota_only(token_str: str, known_email: str = None):
                 elif "5h" in bid or win == "5h":
                     h5_pct, h5_reset = pct_val, reset_str
 
+        # Fallback 1: accounts returning a single "All Models" group (e.g. unused/free-tier
+        # accounts with per-model buckets and no resetTime yet).
+        if week_pct is None and h5_pct is None:
+            gemini_buckets = []
+            for grp in groups:
+                for b in grp.get("buckets", []):
+                    bid = (b.get("bucketId") or "").lower()
+                    if "gemini" in bid:
+                        rem = b.get("remainingFraction", 0.0)
+                        gemini_buckets.append((float(rem), b.get("resetTime")))
+            if gemini_buckets:
+                min_frac, min_reset = min(gemini_buckets, key=lambda x: x[0])
+                pct_val = round(min_frac * 100.0, 1)
+                rstr = format_reset_short(min_reset)
+                if pct_val >= 100.0:
+                    week_pct, week_reset = 100.0, rstr
+                    h5_pct, h5_reset = 100.0, rstr
+                else:
+                    h5_pct, h5_reset = pct_val, rstr
+
         # Fallback: when retrieveUserQuotaSummary omits the 'Gemini Models' group (e.g. after
         # server/version routing changes), query fetchAvailableModels for the active Gemini quota.
         if week_pct is None or h5_pct is None:
