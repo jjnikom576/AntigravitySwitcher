@@ -536,6 +536,7 @@ class Api:
 
         manifest = core.load_manifest()
         current = core.get_current_keychain_token()
+        current_email = (core.extract_email_from_token(current) or "").strip().lower() if current else ""
         manifest_dirty = False
         items = list(manifest.items())
 
@@ -607,10 +608,17 @@ class Api:
                         "email": email,
                     }
 
+            is_active = bool(
+                current
+                and (
+                    tok == current
+                    or (current_email and email and email.strip().lower() == current_email)
+                )
+            )
             out.append({
                 "key": key,
                 "email": email,
-                "active": bool(current and tok == current),
+                "active": is_active,
                 "h5": h5,
                 "week": wk,
                 "h5_reset": h5_reset,

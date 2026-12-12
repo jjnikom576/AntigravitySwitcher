@@ -2,8 +2,11 @@
 (target 'gemini:antigravity', UTF-8 blob), which Python's `keyring` doesn't match."""
 import base64
 import ctypes
+import json
 from ctypes import wintypes
 
+UNIFIED_TARGET = "gemini:antigravity-unified"
+UNIFIED_USER = "antigravity-unified"
 TARGET = "gemini:antigravity"
 USER = "antigravity"
 PREFIX = "go-keyring-base64:"
@@ -39,9 +42,9 @@ advapi32.CredDeleteW.restype = wintypes.BOOL
 advapi32.CredFree.argtypes = [ctypes.c_void_p]
 
 
-def read_token():
+def _read_target(target_name):
     p = ctypes.POINTER(CREDENTIAL)()
-    if not advapi32.CredReadW(TARGET, CRED_TYPE_GENERIC, 0, ctypes.byref(p)):
+    if not advapi32.CredReadW(target_name, CRED_TYPE_GENERIC, 0, ctypes.byref(p)):
         return None
     try:
         c = p.contents
@@ -61,26 +64,56 @@ def read_token():
     return None
 
 
-def write_token(token):
-    if token.startswith(PREFIX):
-        blob = base64.b64decode(token[len(PREFIX):])
-    else:
-        blob = token.encode("utf-8")
+def read_token():
+    # Prefer the new unified credential target; fall back to legacy target.
+    tok = _read_target(UNIFIED_TARGET)
+    if tok:
+        return tok
+    return _read_target(TARGET)
+
+
+def _write_target(target_name, user_name, blob):
     buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
     cred = CREDENTIAL()
     cred.Type = CRED_TYPE_GENERIC
-    cred.TargetName = TARGET
-    cred.UserName = USER
+    cred.TargetName = target_name
+    cred.UserName = user_name
     cred.CredentialBlobSize = len(blob)
     cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
     cred.Persist = CRED_PERSIST_LOCAL_MACHINE
     if advapi32.CredWriteW(ctypes.byref(cred), 0):
         return True, ""
-    return False, f"CredWrite failed: {ctypes.get_last_error()}"
+    return False, f"CredWrite({target_name}) failed: {ctypes.get_last_error()}"
+
+
+def write_token(token):
+    if token.startswith(PREFIX):
+        blob = base64.b64decode(token[len(PREFIX):])
+    else:
+        blob = token.encode("utf-8")
+
+    # Ensure unified flag is present for the new gemini:antigravity-unified target.
+    unified_blob = blob
+    try:
+        data = json.loads(blob.decode("utf-8"))
+        if isinstance(data, dict) and not data.get("unified"):
+            data["unified"] = True
+            unified_blob = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    except Exception:
+        pass
+
+    ok, err = _write_target(UNIFIED_TARGET, UNIFIED_USER, unified_blob)
+    if not ok:
+        return False, err
+    # Also update the legacy target so older builds remain in sync if present.
+    _write_target(TARGET, USER, blob)
+    return True, ""
 
 
 def delete_token():
-    return bool(advapi32.CredDeleteW(TARGET, CRED_TYPE_GENERIC, 0))
+    ok_unified = bool(advapi32.CredDeleteW(UNIFIED_TARGET, CRED_TYPE_GENERIC, 0))
+    ok_legacy = bool(advapi32.CredDeleteW(TARGET, CRED_TYPE_GENERIC, 0))
+    return ok_unified or ok_legacy
 
 
 def patch_core(core):
