@@ -435,6 +435,10 @@
       <span>🔝 Auto-return to higher priority</span>
       <div id="autoReturn" class="switch" onclick="toggleAutoReturn()"></div>
     </div>
+    <div class="toggle-row" title="Wait until all running Antigravity chats become idle before auto-switching">
+      <span>⏳ Wait for all chats to finish</span>
+      <div id="waitForIdle" class="switch on" onclick="toggleWaitForIdle()"></div>
+    </div>
     <div class="footer-actions">
       <span onclick="pywebview.api.add_account()">+ Add Account</span>
       <span onclick="pywebview.api.quit()">Quit</span>
@@ -707,6 +711,12 @@ async function toggleAutoReturn() {
   el.classList.toggle("on", await pywebview.api.set_auto_return(next));
 }
 
+async function toggleWaitForIdle() {
+  const el = document.getElementById("waitForIdle");
+  const next = !el.classList.contains("on");
+  el.classList.toggle("on", await pywebview.api.set_wait_for_idle(next));
+}
+
 window.addEventListener("blur", () => {
   if (apiReady) pywebview.api.blurred();
 });
@@ -720,6 +730,7 @@ window.onShow = async () => {
   document.getElementById("autoRestart").classList.toggle("on", await pywebview.api.get_auto_restart());
   document.getElementById("autoFailover").classList.toggle("on", await pywebview.api.get_auto_failover());
   document.getElementById("autoReturn").classList.toggle("on", await pywebview.api.get_auto_return());
+  document.getElementById("waitForIdle").classList.toggle("on", await pywebview.api.get_wait_for_idle());
   await loadFastAndLive();
 };
 

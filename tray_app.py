@@ -739,6 +739,15 @@ class Api:
         self._save_settings(s)
         return bool(s["auto_return"])
 
+    def get_wait_for_idle(self):
+        return bool(self._load_settings().get("wait_for_idle", True))
+
+    def set_wait_for_idle(self, enabled):
+        s = self._load_settings()
+        s["wait_for_idle"] = bool(enabled)
+        self._save_settings(s)
+        return bool(s["wait_for_idle"])
+
     def get_auto_restart(self):
         return bool(self._load_settings().get("auto_restart", True))
 
@@ -1181,13 +1190,52 @@ def _start_tray_watchdog(icon):
     threading.Thread(target=_loop, name="TrayWatchdog", daemon=True).start()
 
 
+def _count_running_chats() -> int:
+    """Return the number of active/running Antigravity Desktop conversations (read-only)."""
+    import sqlite3
+
+    db_path = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "conversation_summaries.db")
+    if not os.path.isfile(db_path):
+        return 0
+    norm_db = db_path.replace("\\", "/")
+    con = None
+    sql = """
+        SELECT COUNT(*)
+        FROM conversation_summaries
+        WHERE killed = 0
+          AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle != 0)
+    """
+    try:
+        try:
+            con = sqlite3.connect(f"file:{norm_db}?mode=ro", uri=True, timeout=1.5)
+            row = con.execute(sql).fetchone()
+        except sqlite3.OperationalError:
+            if con:
+                con.close()
+                con = None
+            con = sqlite3.connect(f"file:{norm_db}?immutable=1", uri=True, timeout=1.5)
+            row = con.execute(sql).fetchone()
+        return int(row[0]) if row else 0
+    except Exception as exc:
+        logging.warning("[WARN] _count_running_chats failed: %s", exc)
+        return 0
+    finally:
+        if con:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+
 def _start_failover_monitor(api):
     """Background daemon that checks active account quota every 60s and switches to the
-    highest-priority account with remaining quota when Auto-failover is enabled."""
+    highest-priority account with remaining quota when Auto-failover or Auto-return is enabled."""
     def _loop():
         last_failover_at = 0.0
+        deferred = False
         while True:
-            time.sleep(60.0)
+            time.sleep(10.0 if deferred else 60.0)
+            deferred = False
             try:
                 settings = api._load_settings()
                 auto_failover = bool(settings.get("auto_failover", False))
@@ -1242,6 +1290,16 @@ def _start_failover_monitor(api):
                         continue
                 else:
                     continue
+
+                if bool(settings.get("wait_for_idle", True)):
+                    running = _count_running_chats()
+                    if running > 0:
+                        logging.info(
+                            "[INFO] %s deferred (%s -> %s): %d chat(s) still running",
+                            reason, active.get("key"), candidate.get("key"), running,
+                        )
+                        deferred = True
+                        continue
 
                 do_restart = bool(settings.get("auto_restart", True))
                 logging.info(
