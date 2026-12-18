@@ -431,6 +431,10 @@
       <span>⚡ Auto-failover (Wk &lt; 1% | 5h &lt; 2%)</span>
       <div id="autoFailover" class="switch" onclick="toggleFailover()"></div>
     </div>
+    <div class="toggle-row" title="Switch back to a higher-priority account as soon as its 5h quota resets (>= 95%) and Week >= 1%">
+      <span>🔝 Auto-return to higher priority</span>
+      <div id="autoReturn" class="switch" onclick="toggleAutoReturn()"></div>
+    </div>
     <div class="footer-actions">
       <span onclick="pywebview.api.add_account()">+ Add Account</span>
       <span onclick="pywebview.api.quit()">Quit</span>
@@ -697,6 +701,12 @@ async function toggleFailover() {
   el.classList.toggle("on", await pywebview.api.set_auto_failover(next));
 }
 
+async function toggleAutoReturn() {
+  const el = document.getElementById("autoReturn");
+  const next = !el.classList.contains("on");
+  el.classList.toggle("on", await pywebview.api.set_auto_return(next));
+}
+
 window.addEventListener("blur", () => {
   if (apiReady) pywebview.api.blurred();
 });
@@ -709,6 +719,7 @@ window.onShow = async () => {
   document.getElementById("autoStart").classList.toggle("on", await pywebview.api.get_autostart());
   document.getElementById("autoRestart").classList.toggle("on", await pywebview.api.get_auto_restart());
   document.getElementById("autoFailover").classList.toggle("on", await pywebview.api.get_auto_failover());
+  document.getElementById("autoReturn").classList.toggle("on", await pywebview.api.get_auto_return());
   await loadFastAndLive();
 };
 

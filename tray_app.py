@@ -730,6 +730,15 @@ class Api:
         self._save_settings(s)
         return bool(s["auto_failover"])
 
+    def get_auto_return(self):
+        return bool(self._load_settings().get("auto_return", False))
+
+    def set_auto_return(self, enabled):
+        s = self._load_settings()
+        s["auto_return"] = bool(enabled)
+        self._save_settings(s)
+        return bool(s["auto_return"])
+
     def get_auto_restart(self):
         return bool(self._load_settings().get("auto_restart", True))
 
@@ -1181,50 +1190,71 @@ def _start_failover_monitor(api):
             time.sleep(60.0)
             try:
                 settings = api._load_settings()
-                if not settings.get("auto_failover", False):
+                auto_failover = bool(settings.get("auto_failover", False))
+                auto_return = bool(settings.get("auto_return", False))
+                if not auto_failover and not auto_return:
                     continue
                 if (time.time() - last_failover_at) < 120.0:
                     continue
                 wk_threshold = float(settings.get("failover_week_threshold", 1.0))
                 h5_threshold = float(settings.get("failover_5h_threshold", 2.0))
+                return_5h_threshold = float(settings.get("auto_return_5h_threshold", 95.0))
                 accs = api.get_accounts(fetch_usage=True)
-                active = next((a for a in accs if a.get("active")), None)
-                if not active:
+                active_idx = next((i for i, a in enumerate(accs) if a.get("active")), -1)
+                if active_idx < 0:
                     continue
+                active = accs[active_idx]
                 h5 = active.get("h5")
                 wk = active.get("week")
                 wk_low = wk is not None and not active.get("week_stale") and wk < wk_threshold
                 h5_low = h5 is not None and not active.get("h5_stale") and h5 < h5_threshold
-                if not (wk_low or h5_low):
-                    continue
 
-                # Pick the highest-priority non-active account with both Week and 5h above thresholds.
                 candidate = None
-                for a in accs:
-                    if a.get("active"):
+                reason = ""
+                if auto_failover and (wk_low or h5_low):
+                    # Pick the highest-priority non-active account with both Week and 5h above thresholds.
+                    for a in accs:
+                        if a.get("active"):
+                            continue
+                        ah5 = a.get("h5")
+                        awk = a.get("week")
+                        if ah5 is None and awk is None:
+                            continue
+                        if (awk is None or awk >= wk_threshold) and (ah5 is None or ah5 >= h5_threshold):
+                            candidate = a
+                            reason = "auto-failover"
+                            break
+                    if not candidate:
+                        logging.info("[INFO] auto-failover: active %s low, no available backup account", active.get("key"))
                         continue
-                    ah5 = a.get("h5")
-                    awk = a.get("week")
-                    if ah5 is None and awk is None:
+                elif auto_return and active_idx > 0:
+                    # Return to a strictly higher-priority account once its 5h window has reset (>= 95%) and Week >= 1%.
+                    for a in accs[:active_idx]:
+                        ah5 = a.get("h5")
+                        awk = a.get("week")
+                        if ah5 is None or a.get("h5_stale") or a.get("week_stale"):
+                            continue
+                        if (awk is None or awk >= wk_threshold) and ah5 >= return_5h_threshold:
+                            candidate = a
+                            reason = "auto-return"
+                            break
+                    if not candidate:
                         continue
-                    if (awk is None or awk >= wk_threshold) and (ah5 is None or ah5 >= h5_threshold):
-                        candidate = a
-                        break
-                if not candidate:
-                    logging.info("[INFO] auto-failover: active %s low, no available backup account", active.get("key"))
+                else:
                     continue
 
                 do_restart = bool(settings.get("auto_restart", True))
                 logging.info(
-                    "[INFO] auto-failover: %s (wk=%s, 5h=%s) -> %s (restart=%s)",
-                    active.get("key"), wk, h5, candidate.get("key"), do_restart,
+                    "[INFO] %s: %s (wk=%s, 5h=%s) -> %s (restart=%s)",
+                    reason, active.get("key"), wk, h5, candidate.get("key"), do_restart,
                 )
                 last_failover_at = time.time()
                 api._switch(candidate["key"], do_restart)
                 if api._icon and hasattr(api._icon, "notify"):
                     try:
+                        label = "Auto-returned" if reason == "auto-return" else "Auto-switched"
                         api._icon.notify(
-                            f"Auto-switched to {candidate.get('email') or candidate.get('key')}",
+                            f"{label} to {candidate.get('email') or candidate.get('key')}",
                             "Antigravity Switcher",
                         )
                     except Exception:
