@@ -1185,19 +1185,20 @@ def _start_failover_monitor(api):
                     continue
                 if (time.time() - last_failover_at) < 120.0:
                     continue
-                threshold = float(settings.get("failover_threshold", 2.0))
+                wk_threshold = float(settings.get("failover_week_threshold", 1.0))
+                h5_threshold = float(settings.get("failover_5h_threshold", 2.0))
                 accs = api.get_accounts(fetch_usage=True)
                 active = next((a for a in accs if a.get("active")), None)
                 if not active:
                     continue
                 h5 = active.get("h5")
                 wk = active.get("week")
-                h5_low = h5 is not None and not active.get("h5_stale") and h5 <= threshold
-                wk_low = wk is not None and not active.get("week_stale") and wk <= threshold
-                if not (h5_low or wk_low):
+                wk_low = wk is not None and not active.get("week_stale") and wk < wk_threshold
+                h5_low = h5 is not None and not active.get("h5_stale") and h5 < h5_threshold
+                if not (wk_low or h5_low):
                     continue
 
-                # Pick the highest-priority non-active account that still has quota above threshold.
+                # Pick the highest-priority non-active account with both Week and 5h above thresholds.
                 candidate = None
                 for a in accs:
                     if a.get("active"):
@@ -1206,7 +1207,7 @@ def _start_failover_monitor(api):
                     awk = a.get("week")
                     if ah5 is None and awk is None:
                         continue
-                    if (ah5 is None or ah5 > threshold) and (awk is None or awk > threshold):
+                    if (awk is None or awk >= wk_threshold) and (ah5 is None or ah5 >= h5_threshold):
                         candidate = a
                         break
                 if not candidate:
