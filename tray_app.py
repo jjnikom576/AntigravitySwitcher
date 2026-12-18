@@ -672,6 +672,7 @@ class Api:
         self._shown_at = 0.0
         self._ready = threading.Event()
         self._lock = threading.Lock()
+        self._switch_lock = threading.Lock()
         self._cache = self._load_cache()
 
     # Last known quota per account, persisted so a restart does not lose it.
@@ -702,6 +703,41 @@ class Api:
         s["hide_emails"] = bool(enabled)
         self._save_settings(s)
         return bool(s["hide_emails"])
+
+    def get_priority_order(self):
+        raw = self._load_settings().get("priority_order")
+        return [str(k) for k in raw] if isinstance(raw, list) else []
+
+    def set_priority_order(self, order):
+        clean = []
+        seen = set()
+        for k in (order or []):
+            ks = str(k)
+            if ks and ks not in seen:
+                seen.add(ks)
+                clean.append(ks)
+        s = self._load_settings()
+        s["priority_order"] = clean
+        self._save_settings(s)
+        return clean
+
+    def get_auto_failover(self):
+        return bool(self._load_settings().get("auto_failover", False))
+
+    def set_auto_failover(self, enabled):
+        s = self._load_settings()
+        s["auto_failover"] = bool(enabled)
+        self._save_settings(s)
+        return bool(s["auto_failover"])
+
+    def get_auto_restart(self):
+        return bool(self._load_settings().get("auto_restart", True))
+
+    def set_auto_restart(self, enabled):
+        s = self._load_settings()
+        s["auto_restart"] = bool(enabled)
+        self._save_settings(s)
+        return bool(s["auto_restart"])
 
     def _load_cache(self):
         import json
@@ -812,7 +848,17 @@ class Api:
         current_rt = _extract_refresh_token(current)
         current_email = _resolve_live_email(current, current_rt)
         manifest_dirty = False
-        items = list(manifest.items())
+        raw_items = list(manifest.items())
+        order = self.get_priority_order()
+        if order:
+            rank = {k: idx for idx, k in enumerate(order)}
+            fallback_base = len(order)
+            items = sorted(
+                raw_items,
+                key=lambda kv: rank.get(kv[0], fallback_base + raw_items.index(kv)),
+            )
+        else:
+            items = raw_items
 
         tokens = {}
         for key, info in items:
@@ -927,43 +973,44 @@ class Api:
         threading.Thread(target=self._switch, args=(key, restart), daemon=True).start()
 
     def _switch(self, key, restart):
-        m = core.load_manifest()
-        tf = resolve_token_file(m.get(key))
-        if not tf:
-            msgbox(f"ไม่พบไฟล์ Token ของบัญชี '{key}'")
-            return
-        with open(tf, "r", encoding="utf-8") as f:
-            tok = f.read().strip()
-        curr_now = core.get_current_keychain_token()
-        curr_rt = _extract_refresh_token(curr_now)
-        tok_rt = _extract_refresh_token(tok)
-        if tok == curr_now or (curr_rt and tok_rt and curr_rt == tok_rt):
-            logging.info("switch: %s already active, skipping", key)
-            return
+        with self._switch_lock:
+            m = core.load_manifest()
+            tf = resolve_token_file(m.get(key))
+            if not tf:
+                msgbox(f"ไม่พบไฟล์ Token ของบัญชี '{key}'")
+                return
+            with open(tf, "r", encoding="utf-8") as f:
+                tok = f.read().strip()
+            curr_now = core.get_current_keychain_token()
+            curr_rt = _extract_refresh_token(curr_now)
+            tok_rt = _extract_refresh_token(tok)
+            if tok == curr_now or (curr_rt and tok_rt and curr_rt == tok_rt):
+                logging.info("switch: %s already active, skipping", key)
+                return
 
-        # Pre-refresh access_token while Antigravity is still up (fast network call),
-        # then kill Antigravity BEFORE writing Credential Manager to eliminate races.
-        fresh_tok, refreshed = _refresh_token_blob(tok)
-        if refreshed:
-            try:
-                with open(tf, "w", encoding="utf-8") as f:
-                    f.write(fresh_tok)
-            except Exception as exc:
-                logging.warning("[WARN] could not persist refreshed token to %s: %s", tf, exc)
-        logging.info("[INFO] switch: key=%s restart=%s refreshed=%s", key, restart, refreshed)
+            # Pre-refresh access_token while Antigravity is still up (fast network call),
+            # then kill Antigravity BEFORE writing Credential Manager to eliminate races.
+            fresh_tok, refreshed = _refresh_token_blob(tok)
+            if refreshed:
+                try:
+                    with open(tf, "w", encoding="utf-8") as f:
+                        f.write(fresh_tok)
+                except Exception as exc:
+                    logging.warning("[WARN] could not persist refreshed token to %s: %s", tf, exc)
+            logging.info("[INFO] switch: key=%s restart=%s refreshed=%s", key, restart, refreshed)
 
-        if restart:
-            _kill_antigravity_windows()
+            if restart:
+                _kill_antigravity_windows()
 
-        ok, err = core.set_keychain_token(fresh_tok)
-        if not ok:
-            msgbox(f"สลับบัญชีไม่สำเร็จ: {err}")
+            ok, err = core.set_keychain_token(fresh_tok)
+            if not ok:
+                msgbox(f"สลับบัญชีไม่สำเร็จ: {err}")
+                if restart:
+                    _launch_antigravity_windows()
+                return
+
             if restart:
                 _launch_antigravity_windows()
-            return
-
-        if restart:
-            _launch_antigravity_windows()
 
     def get_autostart(self):
         return autostart_enabled()
@@ -1125,6 +1172,68 @@ def _start_tray_watchdog(icon):
     threading.Thread(target=_loop, name="TrayWatchdog", daemon=True).start()
 
 
+def _start_failover_monitor(api):
+    """Background daemon that checks active account quota every 60s and switches to the
+    highest-priority account with remaining quota when Auto-failover is enabled."""
+    def _loop():
+        last_failover_at = 0.0
+        while True:
+            time.sleep(60.0)
+            try:
+                settings = api._load_settings()
+                if not settings.get("auto_failover", False):
+                    continue
+                if (time.time() - last_failover_at) < 120.0:
+                    continue
+                threshold = float(settings.get("failover_threshold", 2.0))
+                accs = api.get_accounts(fetch_usage=True)
+                active = next((a for a in accs if a.get("active")), None)
+                if not active:
+                    continue
+                h5 = active.get("h5")
+                wk = active.get("week")
+                h5_low = h5 is not None and not active.get("h5_stale") and h5 <= threshold
+                wk_low = wk is not None and not active.get("week_stale") and wk <= threshold
+                if not (h5_low or wk_low):
+                    continue
+
+                # Pick the highest-priority non-active account that still has quota above threshold.
+                candidate = None
+                for a in accs:
+                    if a.get("active"):
+                        continue
+                    ah5 = a.get("h5")
+                    awk = a.get("week")
+                    if ah5 is None and awk is None:
+                        continue
+                    if (ah5 is None or ah5 > threshold) and (awk is None or awk > threshold):
+                        candidate = a
+                        break
+                if not candidate:
+                    logging.info("[INFO] auto-failover: active %s low, no available backup account", active.get("key"))
+                    continue
+
+                do_restart = bool(settings.get("auto_restart", True))
+                logging.info(
+                    "[INFO] auto-failover: %s (wk=%s, 5h=%s) -> %s (restart=%s)",
+                    active.get("key"), wk, h5, candidate.get("key"), do_restart,
+                )
+                last_failover_at = time.time()
+                api._switch(candidate["key"], do_restart)
+                if api._icon and hasattr(api._icon, "notify"):
+                    try:
+                        api._icon.notify(
+                            f"Auto-switched to {candidate.get('email') or candidate.get('key')}",
+                            "Antigravity Switcher",
+                        )
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logging.warning("[WARN] failover monitor error: %s", exc)
+
+    threading.Thread(target=_loop, name="FailoverMonitor", daemon=True).start()
+
+
 def main():
     kill_previous_instances()
     logging.info("start pid=%s frozen=%s argv=%s", os.getpid(), IS_FROZEN, sys.argv)
@@ -1169,6 +1278,7 @@ def main():
     )
     api._icon.run_detached()
     _start_tray_watchdog(api._icon)
+    _start_failover_monitor(api)
     logging.info("tray icon started")
 
     def on_start():

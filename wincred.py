@@ -3,6 +3,7 @@
 import base64
 import ctypes
 import json
+import secrets
 from ctypes import wintypes
 
 UNIFIED_TARGET = "gemini:antigravity-unified"
@@ -92,12 +93,13 @@ def write_token(token):
     else:
         blob = token.encode("utf-8")
 
-    # Ensure unified flag is present for the new gemini:antigravity-unified target.
+    # Ensure unified flag and fresh writer_id are present so Antigravity detects external updates.
     unified_blob = blob
     try:
         data = json.loads(blob.decode("utf-8"))
-        if isinstance(data, dict) and not data.get("unified"):
+        if isinstance(data, dict):
             data["unified"] = True
+            data["writer_id"] = secrets.token_urlsafe(32)
             unified_blob = json.dumps(data, separators=(",", ":")).encode("utf-8")
     except Exception:
         pass

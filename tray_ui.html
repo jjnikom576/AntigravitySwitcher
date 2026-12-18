@@ -99,13 +99,48 @@
     border-radius: 8px;
     border: 1px solid transparent;
     cursor: pointer;
-    transition: background 0.12s ease, border-color 0.12s ease;
+    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+    position: relative;
   }
   .account-item:hover { background: var(--hover-bg); }
   .account-item.active {
     background: var(--active-bg);
     border-color: var(--active-border);
-    cursor: default;
+    cursor: grab;
+  }
+  .account-item.dragging {
+    opacity: 0.42;
+    background: rgba(56, 189, 248, 0.08);
+  }
+  .account-item.drag-over-top {
+    box-shadow: inset 0 2px 0 0 var(--accent);
+  }
+  .account-item.drag-over-bottom {
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+  }
+  .drag-handle {
+    color: #71717a;
+    font-size: 12px;
+    line-height: 1;
+    cursor: grab;
+    flex-shrink: 0;
+    padding: 2px 2px 2px 0;
+    letter-spacing: -1px;
+  }
+  .drag-handle:hover { color: #d4d4d8; }
+  .prio-num {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.07);
+    border-radius: 4px;
+    padding: 1px 4px;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .account-item.active .prio-num {
+    color: var(--accent);
+    background: rgba(56, 189, 248, 0.16);
   }
 
   .acc-top {
@@ -392,6 +427,10 @@
       <span>🔄 Auto-restart Antigravity on switch</span>
       <div id="autoRestart" class="switch on" onclick="toggleRestart()"></div>
     </div>
+    <div class="toggle-row" title="Automatically switch to the highest-priority backup account when active quota drops to <= 2%">
+      <span>⚡ Auto-failover by priority (<= 2%)</span>
+      <div id="autoFailover" class="switch" onclick="toggleFailover()"></div>
+    </div>
     <div class="footer-actions">
       <span onclick="pywebview.api.add_account()">+ Add Account</span>
       <span onclick="pywebview.api.quit()">Quit</span>
@@ -421,6 +460,8 @@ let accounts = [];
 let pendingIdx = null;
 let apiReady = false;
 let hideEmails = false;
+let dragFromIdx = null;
+let justDragged = false;
 
 const cls = p => p >= 50 ? "fill-green" : p >= 25 ? "fill-yellow" : "fill-red";
 const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -466,10 +507,20 @@ function render() {
     list.innerHTML = '<div class="empty">ยังไม่มีบัญชีที่บันทึกไว้<br>คลิก <b>+ Add Account</b> ด้านล่างเพื่อเพิ่มบัญชี</div>';
   } else {
     list.innerHTML = accounts.map((a, i) => `
-      <div class="account-item${a.active ? " active" : ""}" onclick="select(${i})">
+      <div class="account-item${a.active ? " active" : ""}"
+           draggable="true"
+           data-idx="${i}"
+           ondragstart="onDragStart(event, ${i})"
+           ondragover="onDragOver(event, ${i})"
+           ondragleave="onDragLeave(event)"
+           ondrop="onDrop(event, ${i})"
+           ondragend="onDragEnd()"
+           onclick="select(${i})">
         <div class="acc-top">
           <div class="acc-email${hideEmails ? " masked" : ""}">
-            ${a.active ? '<span class="check">✓</span>' : '<span style="width:12px;display:inline-block;flex-shrink:0"></span>'}
+            <span class="drag-handle" title="Drag to reorder priority">⋮⋮</span>
+            <span class="prio-num">#${i + 1}</span>
+            ${a.active ? '<span class="check">✓</span>' : ''}
             <span>${esc(displayName(a, i))}</span>
           </div>
           <span class="acc-status">${a.active ? "Active" : "Click to switch"}</span>
@@ -527,7 +578,68 @@ async function refresh() {
   }
 }
 
+function clearDragStyles() {
+  document.querySelectorAll(".account-item").forEach(el => {
+    el.classList.remove("dragging", "drag-over-top", "drag-over-bottom");
+  });
+}
+
+function onDragStart(ev, idx) {
+  dragFromIdx = idx;
+  justDragged = true;
+  ev.dataTransfer.effectAllowed = "move";
+  try { ev.dataTransfer.setData("text/plain", String(idx)); } catch (e) {}
+  ev.currentTarget.classList.add("dragging");
+}
+
+function onDragOver(ev, idx) {
+  if (dragFromIdx === null || dragFromIdx === idx) return;
+  ev.preventDefault();
+  ev.dataTransfer.dropEffect = "move";
+  const el = ev.currentTarget;
+  const rect = el.getBoundingClientRect();
+  const after = (ev.clientY - rect.top) > (rect.height / 2);
+  el.classList.toggle("drag-over-bottom", after);
+  el.classList.toggle("drag-over-top", !after);
+}
+
+function onDragLeave(ev) {
+  ev.currentTarget.classList.remove("drag-over-top", "drag-over-bottom");
+}
+
+async function onDrop(ev, targetIdx) {
+  ev.preventDefault();
+  if (dragFromIdx === null || dragFromIdx === targetIdx) {
+    clearDragStyles();
+    return;
+  }
+  const el = ev.currentTarget;
+  const rect = el.getBoundingClientRect();
+  const after = (ev.clientY - rect.top) > (rect.height / 2);
+  const [moved] = accounts.splice(dragFromIdx, 1);
+  let insertAt = targetIdx;
+  if (dragFromIdx < targetIdx) insertAt -= 1;
+  if (after) insertAt += 1;
+  insertAt = Math.max(0, Math.min(accounts.length, insertAt));
+  accounts.splice(insertAt, 0, moved);
+  dragFromIdx = null;
+  clearDragStyles();
+  render();
+  if (apiReady) {
+    try {
+      await pywebview.api.set_priority_order(accounts.map(a => a.key));
+    } catch (e) {}
+  }
+}
+
+function onDragEnd() {
+  dragFromIdx = null;
+  clearDragStyles();
+  setTimeout(() => { justDragged = false; }, 120);
+}
+
 function select(i) {
+  if (justDragged) return;
   if (!accounts[i] || accounts[i].active) return;
   pendingIdx = i;
   const curIdx = accounts.findIndex(a => a.active);
@@ -573,8 +685,16 @@ async function toggleAuto() {
   el.classList.toggle("on", await pywebview.api.set_autostart(!el.classList.contains("on")));
 }
 
-function toggleRestart() {
-  document.getElementById("autoRestart").classList.toggle("on");
+async function toggleRestart() {
+  const el = document.getElementById("autoRestart");
+  const next = !el.classList.contains("on");
+  el.classList.toggle("on", await pywebview.api.set_auto_restart(next));
+}
+
+async function toggleFailover() {
+  const el = document.getElementById("autoFailover");
+  const next = !el.classList.contains("on");
+  el.classList.toggle("on", await pywebview.api.set_auto_failover(next));
 }
 
 window.addEventListener("blur", () => {
@@ -587,6 +707,8 @@ window.onShow = async () => {
   hideEmails = await pywebview.api.get_hide_emails();
   document.getElementById("hideEmailChk").checked = hideEmails;
   document.getElementById("autoStart").classList.toggle("on", await pywebview.api.get_autostart());
+  document.getElementById("autoRestart").classList.toggle("on", await pywebview.api.get_auto_restart());
+  document.getElementById("autoFailover").classList.toggle("on", await pywebview.api.get_auto_failover());
   await loadFastAndLive();
 };
 
