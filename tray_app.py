@@ -340,13 +340,81 @@ def apply_popup_chrome(hwnd: int):
         pass
 
 
-def restart_antigravity_windows():
+def _kill_antigravity_windows(timeout_sec: float = 4.0):
+    """Terminate Antigravity and language_server and wait until both have fully exited."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    subprocess.run(["taskkill", "/F", "/IM", "Antigravity.exe", "/T"], capture_output=True, creationflags=flags)
+    subprocess.run(["taskkill", "/F", "/IM", "language_server.exe", "/T"], capture_output=True, creationflags=flags)
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        out = subprocess.run(
+            ["tasklist", "/NH"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=flags,
+        ).stdout.lower()
+        if "antigravity.exe" not in out and "language_server.exe" not in out:
+            break
+        time.sleep(0.25)
+    time.sleep(0.35)
+
+
+def _launch_antigravity_windows():
     exe = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity", "Antigravity.exe")
-    subprocess.run(["taskkill", "/F", "/IM", "Antigravity.exe", "/T"], capture_output=True)
-    subprocess.run(["taskkill", "/F", "/IM", "language_server.exe", "/T"], capture_output=True)
-    time.sleep(1.5)
     if os.path.exists(exe):
         subprocess.Popen([exe], close_fds=True)
+
+
+def restart_antigravity_windows():
+    _kill_antigravity_windows()
+    _launch_antigravity_windows()
+
+
+def _refresh_token_blob(tok: str) -> tuple[str, bool]:
+    """Refresh the OAuth access_token before writing to Credential Manager so Antigravity
+    never boots with a stale/expired access_token and falls back to the login screen."""
+    if not tok or not tok.startswith(wincred.PREFIX):
+        return tok, False
+    import base64
+    from datetime import datetime, timedelta, timezone
+    import json
+    import urllib.parse
+    import urllib.request
+
+    try:
+        raw = base64.b64decode(tok[len(wincred.PREFIX):]).decode("utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return tok, False
+        t_obj = data.get("token")
+        if not isinstance(t_obj, dict) or not t_obj.get("refresh_token"):
+            return tok, False
+
+        params = urllib.parse.urlencode(
+            {
+                "client_id": core.OAUTH_CLIENT_ID,
+                "client_secret": core.OAUTH_CLIENT_SECRET,
+                "grant_type": "refresh_token",
+                "refresh_token": t_obj["refresh_token"],
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request("https://oauth2.googleapis.com/token", data=params)
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        new_at = res.get("access_token")
+        if not new_at:
+            return tok, False
+        expires_in = int(res.get("expires_in") or 3600)
+        t_obj["access_token"] = new_at
+        t_obj["token_type"] = res.get("token_type") or t_obj.get("token_type") or "Bearer"
+        t_obj["expiry"] = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        data["token"] = t_obj
+        fresh = wincred.PREFIX + base64.b64encode(json.dumps(data, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        return fresh, True
+    except Exception as exc:
+        logging.warning("[WARN] pre-switch token refresh failed: %s", exc)
+        return tok, False
 
 
 core.restart_antigravity = restart_antigravity_windows
@@ -872,12 +940,30 @@ class Api:
         if tok == curr_now or (curr_rt and tok_rt and curr_rt == tok_rt):
             logging.info("switch: %s already active, skipping", key)
             return
-        ok, err = core.set_keychain_token(tok)
+
+        # Pre-refresh access_token while Antigravity is still up (fast network call),
+        # then kill Antigravity BEFORE writing Credential Manager to eliminate races.
+        fresh_tok, refreshed = _refresh_token_blob(tok)
+        if refreshed:
+            try:
+                with open(tf, "w", encoding="utf-8") as f:
+                    f.write(fresh_tok)
+            except Exception as exc:
+                logging.warning("[WARN] could not persist refreshed token to %s: %s", tf, exc)
+        logging.info("[INFO] switch: key=%s restart=%s refreshed=%s", key, restart, refreshed)
+
+        if restart:
+            _kill_antigravity_windows()
+
+        ok, err = core.set_keychain_token(fresh_tok)
         if not ok:
             msgbox(f"สลับบัญชีไม่สำเร็จ: {err}")
+            if restart:
+                _launch_antigravity_windows()
             return
+
         if restart:
-            core.restart_antigravity()
+            _launch_antigravity_windows()
 
     def get_autostart(self):
         return autostart_enabled()
