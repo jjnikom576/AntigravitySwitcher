@@ -1,0 +1,621 @@
+"""Native Win32 layered floating widget (Android LGL-style dual-ring overlay).
+
+Outer ring: 5h remaining quota.
+Inner ring: 7D (Weekly) remaining quota.
+Center: compact countdowns (top = 5h CD, bottom = 7D CD).
+Hover tooltip: active account label plus full time remaining.
+Zero extra dependencies: uses ctypes (Win32 UpdateLayeredWindow) and Pillow.
+"""
+
+import ctypes
+from ctypes import wintypes
+import logging
+import math
+import os
+import re
+import threading
+import time
+
+from PIL import Image, ImageDraw, ImageFont
+
+# Win32 constants
+WS_POPUP = 0x80000000
+WS_EX_LAYERED = 0x00080000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TRANSPARENT = 0x00000020
+
+SW_HIDE = 0
+SW_SHOWNOACTIVATE = 4
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+
+WM_DESTROY = 0x0002
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_MOUSEMOVE = 0x0200
+WM_MOUSELEAVE = 0x02A3
+WM_RBUTTONUP = 0x0205
+WM_TIMER = 0x0113
+
+TME_LEAVE = 0x00000002
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+DIB_RGB_COLORS = 0
+BI_RGB = 0
+SPI_GETWORKAREA = 0x0030
+MF_STRING = 0x0000
+TPM_RETURNCMD = 0x0100
+TPM_NONOTIFY = 0x0080
+
+IDC_ARROW = 32512
+IDC_HAND = 32649
+
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_byte),
+        ("BlendFlags", ctypes.c_byte),
+        ("SourceConstantAlpha", ctypes.c_byte),
+        ("AlphaFormat", ctypes.c_byte),
+    ]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+class TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTrack", wintypes.HWND),
+        ("dwHoverTime", wintypes.DWORD),
+    ]
+
+
+u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+u32.DefWindowProcW.restype = LRESULT
+u32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+u32.RegisterClassExW.restype = wintypes.ATOM
+u32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+u32.CreateWindowExW.restype = wintypes.HWND
+u32.UpdateLayeredWindow.argtypes = [
+    wintypes.HWND, wintypes.HDC, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
+    wintypes.HDC, ctypes.POINTER(POINT), wintypes.COLORREF,
+    ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD,
+]
+u32.UpdateLayeredWindow.restype = wintypes.BOOL
+u32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+u32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+u32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
+u32.GetDC.argtypes = [wintypes.HWND]
+u32.GetDC.restype = wintypes.HDC
+u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+g32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+g32.CreateCompatibleDC.restype = wintypes.HDC
+g32.DeleteDC.argtypes = [wintypes.HDC]
+g32.CreateDIBSection.argtypes = [
+    wintypes.HDC, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+]
+g32.CreateDIBSection.restype = wintypes.HBITMAP
+g32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+g32.SelectObject.restype = wintypes.HGDIOBJ
+g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+k32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+ORB_SIZE = 68
+SUPERSAMPLE = 3
+
+
+def _load_font(bold: bool, size: int):
+    candidates = (
+        [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\arialbd.ttf"]
+        if bold
+        else [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"]
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _color_for_pct(pct):
+    if pct is None:
+        return (113, 113, 122, 255)
+    if pct >= 50:
+        return (34, 197, 94, 255)
+    if pct >= 25:
+        return (234, 179, 8, 255)
+    return (239, 68, 68, 255)
+
+
+def _compact_cd(reset_str: str, pct) -> str:
+    if pct is None:
+        return "-"
+    if pct >= 100 or not reset_str:
+        return "Full"
+    m_d = re.search(r"(\d+)\s*d", reset_str)
+    if m_d:
+        return f"{m_d.group(1)}d"
+    m_h = re.search(r"(\d+)\s*h", reset_str)
+    if m_h:
+        return f"{m_h.group(1)}h"
+    m_m = re.search(r"(\d+)\s*m", reset_str)
+    if m_m:
+        return f"{m_m.group(1)}m"
+    return reset_str.strip()[:4]
+
+
+def _full_cd(reset_str: str, pct) -> str:
+    if pct is None:
+        return "No data"
+    if pct >= 100 or not reset_str:
+        return "Full"
+    return reset_str.strip()
+
+
+def _render_orb_image(size: int, h5, wk, h5_reset: str, wk_reset: str) -> Image.Image:
+    ss = SUPERSAMPLE
+    w = size * ss
+    img = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    pad = 2 * ss
+    # Dark glass circle background + subtle rim
+    d.ellipse((pad, pad, w - pad, w - pad), fill=(16, 17, 22, 232), outline=(255, 255, 255, 42), width=ss)
+
+    sw_outer = int(round(4.6 * ss))
+    sw_inner = int(round(3.8 * ss))
+    gap = int(round(2.4 * ss))
+
+    o_box = (pad + sw_outer, pad + sw_outer, w - pad - sw_outer, w - pad - sw_outer)
+    inset_i = pad + sw_outer + sw_outer + gap
+    i_box = (inset_i, inset_i, w - inset_i, w - inset_i)
+
+    # Tracks
+    d.arc(o_box, 0, 360, fill=(255, 255, 255, 28), width=sw_outer)
+    d.arc(i_box, 0, 360, fill=(255, 255, 255, 22), width=sw_inner)
+
+    # Progress arcs (12 o'clock clockwise)
+    def draw_arc_pct(box, pct, width):
+        if pct is None or pct <= 0:
+            return
+        clamped = max(0.0, min(100.0, float(pct)))
+        span = 360.0 * (clamped / 100.0)
+        col = _color_for_pct(clamped)
+        if clamped >= 99.5:
+            d.arc(box, 0, 360, fill=col, width=width)
+        else:
+            d.arc(box, -90, -90 + span, fill=col, width=width)
+
+    draw_arc_pct(o_box, h5, sw_outer)
+    draw_arc_pct(i_box, wk, sw_inner)
+
+    # Center stacked countdown (top = 5h, bottom = 7D)
+    top_txt = _compact_cd(h5_reset, h5)
+    bot_txt = _compact_cd(wk_reset, wk)
+    top_col = (252, 165, 165, 255) if (h5 is not None and h5 < 25) else (248, 250, 252, 255)
+    bot_col = (252, 165, 165, 255) if (wk is not None and wk < 25) else (203, 213, 225, 255)
+
+    f_top = _load_font(True, int(round(13.5 * ss)))
+    f_bot = _load_font(True, int(round(11.5 * ss)))
+    cx = w // 2
+    cy = w // 2
+
+    # Divider hairline
+    div_half = int(round(9 * ss))
+    d.line((cx - div_half, cy, cx + div_half, cy), fill=(255, 255, 255, 48), width=ss)
+
+    d.text((cx, cy - int(round(2.5 * ss))), top_txt, font=f_top, fill=top_col, anchor="mb")
+    d.text((cx, cy + int(round(3.0 * ss))), bot_txt, font=f_bot, fill=bot_col, anchor="mt")
+
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    return img.resize((size, size), resampling)
+
+
+def _render_tooltip_image(label: str, h5, wk, h5_reset: str, wk_reset: str) -> Image.Image:
+    ss = 2
+    pad_x = 12 * ss
+    pad_y = 9 * ss
+    f_title = _load_font(True, 12 * ss)
+    f_row = _load_font(False, 11 * ss)
+    f_row_b = _load_font(True, 11 * ss)
+    f_hint = _load_font(False, 10 * ss)
+
+    h5_val = f"{round(h5)}%  ·  {_full_cd(h5_reset, h5)}" if h5 is not None else "No data"
+    wk_val = f"{round(wk)}%  ·  {_full_cd(wk_reset, wk)}" if wk is not None else "No data"
+    hint_txt = "Click: Open Switcher  ·  Drag: Move"
+
+    probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    tw_title = probe.textlength(f"●  {label}", font=f_title)
+    tw_r1 = probe.textlength("5h (Outer)", font=f_row) + 18 * ss + probe.textlength(h5_val, font=f_row_b)
+    tw_r2 = probe.textlength("7D (Inner)", font=f_row) + 18 * ss + probe.textlength(wk_val, font=f_row_b)
+    tw_hint = probe.textlength(hint_txt, font=f_hint)
+
+    inner_w = int(math.ceil(max(tw_title, tw_r1, tw_r2, tw_hint, 175 * ss)))
+    w = inner_w + pad_x * 2
+    h = int(pad_y * 2 + 19 * ss + 17 * ss + 17 * ss + 17 * ss)
+
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle(
+        (1, 1, w - 2, h - 2),
+        radius=10 * ss,
+        fill=(18, 19, 24, 246),
+        outline=(255, 255, 255, 38),
+        width=ss,
+    )
+
+    y = pad_y
+    d.ellipse((pad_x, y + 4 * ss, pad_x + 6 * ss, y + 10 * ss), fill=(56, 189, 248, 255))
+    d.text((pad_x + 11 * ss, y), label, font=f_title, fill=(56, 189, 248, 255))
+    y += 19 * ss
+
+    d.text((pad_x, y), "5h (Outer)", font=f_row, fill=(156, 163, 175, 255))
+    d.text((w - pad_x, y), h5_val, font=f_row_b, fill=_color_for_pct(h5) if h5 is not None and h5 < 25 else (244, 244, 245, 255), anchor="ra")
+    y += 17 * ss
+
+    d.text((pad_x, y), "7D (Inner)", font=f_row, fill=(156, 163, 175, 255))
+    d.text((w - pad_x, y), wk_val, font=f_row_b, fill=_color_for_pct(wk) if wk is not None and wk < 25 else (244, 244, 245, 255), anchor="ra")
+    y += 17 * ss
+
+    d.text((pad_x, y + 2 * ss), hint_txt, font=f_hint, fill=(113, 113, 122, 255))
+
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    return img.resize((w // ss, h // ss), resampling)
+
+
+def _apply_layered_image(hwnd: int, pil_img: Image.Image, x: int, y: int):
+    """Push a premultiplied-alpha PIL RGBA image into a Win32 WS_EX_LAYERED window."""
+    if not hwnd:
+        return
+    rgba = pil_img.convert("RGBA")
+    w, h = rgba.size
+
+    # Convert straight RGBA -> premultiplied BGRA bytes for UpdateLayeredWindow.
+    raw = bytearray(rgba.tobytes("raw", "BGRA"))
+    for i in range(0, len(raw), 4):
+        a = raw[i + 3]
+        if a == 0:
+            raw[i] = raw[i + 1] = raw[i + 2] = 0
+        elif a < 255:
+            raw[i] = (raw[i] * a + 127) // 255
+            raw[i + 1] = (raw[i + 1] * a + 127) // 255
+            raw[i + 2] = (raw[i + 2] * a + 127) // 255
+
+    screen_dc = u32.GetDC(0)
+    mem_dc = g32.CreateCompatibleDC(screen_dc)
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = w
+    bmi.bmiHeader.biHeight = -h  # top-down DIB
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = BI_RGB
+    bits = ctypes.c_void_p()
+    hbmp = g32.CreateDIBSection(screen_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), 0, 0)
+    old_bmp = g32.SelectObject(mem_dc, hbmp)
+    ctypes.memmove(bits, bytes(raw), len(raw))
+
+    pt_dst = POINT(int(x), int(y))
+    sz = SIZE(w, h)
+    pt_src = POINT(0, 0)
+    blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+    u32.UpdateLayeredWindow(
+        hwnd, screen_dc, ctypes.byref(pt_dst), ctypes.byref(sz),
+        mem_dc, ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA,
+    )
+
+    g32.SelectObject(mem_dc, old_bmp)
+    g32.DeleteObject(hbmp)
+    g32.DeleteDC(mem_dc)
+    u32.ReleaseDC(0, screen_dc)
+
+
+def _get_work_area():
+    rect = wintypes.RECT()
+    u32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+class FloatingWidget:
+    """Thread-safe controller for the LGL-style dual-ring desktop overlay widget."""
+
+    def __init__(self, api):
+        self.api = api
+        self._orb_hwnd = 0
+        self._tip_hwnd = 0
+        self._visible = bool(self.api._load_settings().get("widget_visible", True))
+        self._x = None
+        self._y = None
+        self._dragging = False
+        self._drag_moved = False
+        self._drag_start = (0, 0)
+        self._win_start = (0, 0)
+        self._hovering = False
+        self._tracking_leave = False
+        self._last_sig = None
+        self._ready = threading.Event()
+        self._wndproc_ref = None
+        self._tip_wndproc_ref = None
+        self._state = {"label": "No account", "h5": None, "wk": None, "h5_reset": None, "wk_reset": None}
+
+        left, top, right, bottom = _get_work_area()
+        s = self.api._load_settings()
+        sx = s.get("widget_x")
+        sy = s.get("widget_y")
+        if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
+            self._x = int(max(left, min(right - ORB_SIZE, sx)))
+            self._y = int(max(top, min(bottom - ORB_SIZE, sy)))
+        else:
+            self._x = right - ORB_SIZE - 28
+            self._y = top + 120
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def set_visible(self, visible: bool):
+        self._visible = bool(visible)
+        s = self.api._load_settings()
+        s["widget_visible"] = self._visible
+        self.api._save_settings(s)
+        if self._orb_hwnd:
+            if self._visible:
+                self._refresh_from_api(force=True)
+                u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
+                u32.SetWindowPos(self._orb_hwnd, HWND_TOPMOST, self._x, self._y, ORB_SIZE, ORB_SIZE, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            else:
+                self._hide_tooltip()
+                u32.ShowWindow(self._orb_hwnd, SW_HIDE)
+
+    def toggle(self, *_):
+        self.set_visible(not self._visible)
+
+    def start(self):
+        threading.Thread(target=self._run_loop, name="FloatingWidget", daemon=True).start()
+        self._ready.wait(3.0)
+
+    def _refresh_from_api(self, force: bool = False):
+        try:
+            accs = self.api.get_accounts(fetch_usage=False)
+            hide_emails = self.api.get_hide_emails()
+            idx = next((i for i, a in enumerate(accs) if a.get("active")), -1)
+            if idx >= 0:
+                a = accs[idx]
+                label = f"Account #{idx + 1}" if hide_emails else (a.get("email") or a.get("key") or f"Account #{idx + 1}")
+                state = {
+                    "label": label,
+                    "h5": a.get("h5"),
+                    "wk": a.get("week"),
+                    "h5_reset": a.get("h5_reset"),
+                    "wk_reset": a.get("week_reset"),
+                }
+            else:
+                state = {"label": "No active account", "h5": None, "wk": None, "h5_reset": None, "wk_reset": None}
+            sig = (state["label"], state["h5"], state["wk"], state["h5_reset"], state["wk_reset"])
+            self._state = state
+            if force or sig != self._last_sig:
+                self._last_sig = sig
+                if self._orb_hwnd and self._visible:
+                    orb_img = _render_orb_image(
+                        ORB_SIZE, state["h5"], state["wk"], state["h5_reset"], state["wk_reset"]
+                    )
+                    _apply_layered_image(self._orb_hwnd, orb_img, self._x, self._y)
+                if self._hovering and self._tip_hwnd and self._visible:
+                    self._show_tooltip()
+        except Exception as exc:
+            logging.warning("[WARN] floating widget refresh failed: %s", exc)
+
+    def _show_tooltip(self):
+        if not self._tip_hwnd or not self._visible or self._dragging:
+            return
+        st = self._state
+        tip_img = _render_tooltip_image(st["label"], st["h5"], st["wk"], st["h5_reset"], st["wk_reset"])
+        tw, th = tip_img.size
+        left, top, right, bottom = _get_work_area()
+        tx = self._x - tw - 10
+        if tx < left + 8:
+            tx = self._x + ORB_SIZE + 10
+        ty = self._y + (ORB_SIZE - th) // 2
+        ty = max(top + 6, min(bottom - th - 6, ty))
+        _apply_layered_image(self._tip_hwnd, tip_img, tx, ty)
+        u32.ShowWindow(self._tip_hwnd, SW_SHOWNOACTIVATE)
+
+    def _hide_tooltip(self):
+        if self._tip_hwnd:
+            u32.ShowWindow(self._tip_hwnd, SW_HIDE)
+
+    def _show_context_menu(self, hwnd):
+        menu = u32.CreatePopupMenu()
+        u32.AppendMenuW(menu, MF_STRING, 1, "Open Switcher")
+        u32.AppendMenuW(menu, MF_STRING, 2, "Refresh Usage")
+        u32.AppendMenuW(menu, MF_STRING, 3, "Hide Widget")
+        pt = POINT()
+        u32.GetCursorPos(ctypes.byref(pt))
+        u32.SetForegroundWindow(hwnd)
+        cmd = u32.TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None)
+        u32.DestroyMenu(menu)
+        if cmd == 1:
+            threading.Thread(target=self.api.toggle, daemon=True).start()
+        elif cmd == 2:
+            threading.Thread(target=lambda: (self.api.get_accounts(fetch_usage=True), self._refresh_from_api(True)), daemon=True).start()
+        elif cmd == 3:
+            self.set_visible(False)
+
+    def _run_loop(self):
+        hinst = k32.GetModuleHandleW(None)
+        orb_cls = "AGSwitcherFloatingOrb"
+        tip_cls = "AGSwitcherFloatingTip"
+
+        def orb_proc(hwnd, msg, wp, lp):
+            if msg == WM_LBUTTONDOWN:
+                pt = POINT()
+                u32.GetCursorPos(ctypes.byref(pt))
+                self._dragging = True
+                self._drag_moved = False
+                self._drag_start = (pt.x, pt.y)
+                self._win_start = (self._x, self._y)
+                self._hide_tooltip()
+                u32.SetCapture(hwnd)
+                return 0
+            if msg == WM_MOUSEMOVE:
+                if self._dragging:
+                    pt = POINT()
+                    u32.GetCursorPos(ctypes.byref(pt))
+                    dx = pt.x - self._drag_start[0]
+                    dy = pt.y - self._drag_start[1]
+                    if abs(dx) >= 4 or abs(dy) >= 4:
+                        self._drag_moved = True
+                    left, top, right, bottom = _get_work_area()
+                    self._x = int(max(left, min(right - ORB_SIZE, self._win_start[0] + dx)))
+                    self._y = int(max(top, min(bottom - ORB_SIZE, self._win_start[1] + dy)))
+                    u32.SetWindowPos(hwnd, HWND_TOPMOST, self._x, self._y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
+                else:
+                    if not self._tracking_leave:
+                        tme = TRACKMOUSEEVENT(ctypes.sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0)
+                        u32.TrackMouseEvent(ctypes.byref(tme))
+                        self._tracking_leave = True
+                    if not self._hovering:
+                        self._hovering = True
+                        self._show_tooltip()
+                return 0
+            if msg == WM_MOUSELEAVE:
+                self._tracking_leave = False
+                self._hovering = False
+                self._hide_tooltip()
+                return 0
+            if msg == WM_LBUTTONUP:
+                if self._dragging:
+                    self._dragging = False
+                    u32.ReleaseCapture()
+                    if self._drag_moved:
+                        s = self.api._load_settings()
+                        s["widget_x"] = self._x
+                        s["widget_y"] = self._y
+                        self.api._save_settings(s)
+                    else:
+                        threading.Thread(target=self.api.toggle, daemon=True).start()
+                return 0
+            if msg == WM_RBUTTONUP:
+                self._hide_tooltip()
+                self._show_context_menu(hwnd)
+                return 0
+            if msg == WM_TIMER:
+                if self._visible:
+                    self._refresh_from_api(force=False)
+                return 0
+            if msg == WM_DESTROY:
+                u32.PostQuitMessage(0)
+                return 0
+            return u32.DefWindowProcW(hwnd, msg, wp, lp)
+
+        def tip_proc(hwnd, msg, wp, lp):
+            return u32.DefWindowProcW(hwnd, msg, wp, lp)
+
+        self._wndproc_ref = WNDPROC(orb_proc)
+        self._tip_wndproc_ref = WNDPROC(tip_proc)
+
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = hinst
+        wc.hCursor = u32.LoadCursorW(0, IDC_HAND)
+        wc.lpszClassName = orb_cls
+        u32.RegisterClassExW(ctypes.byref(wc))
+
+        wc_t = WNDCLASSEXW()
+        wc_t.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc_t.lpfnWndProc = self._tip_wndproc_ref
+        wc_t.hInstance = hinst
+        wc_t.hCursor = u32.LoadCursorW(0, IDC_ARROW)
+        wc_t.lpszClassName = tip_cls
+        u32.RegisterClassExW(ctypes.byref(wc_t))
+
+        ex_orb = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        ex_tip = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+
+        self._orb_hwnd = u32.CreateWindowExW(
+            ex_orb, orb_cls, "AGWidget", WS_POPUP,
+            self._x, self._y, ORB_SIZE, ORB_SIZE, 0, 0, hinst, None,
+        )
+        self._tip_hwnd = u32.CreateWindowExW(
+            ex_tip, tip_cls, "AGWidgetTip", WS_POPUP,
+            0, 0, 220, 90, 0, 0, hinst, None,
+        )
+
+        self._refresh_from_api(force=True)
+        if self._visible:
+            u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
+
+        u32.SetTimer(self._orb_hwnd, 1, 10000, None)
+        self._ready.set()
+
+        msg = wintypes.MSG()
+        while u32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))

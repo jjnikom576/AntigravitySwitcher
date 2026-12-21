@@ -673,6 +673,7 @@ class Api:
         self._ready = threading.Event()
         self._lock = threading.Lock()
         self._switch_lock = threading.Lock()
+        self._widget = None
         self._cache = self._load_cache()
 
     # Last known quota per account, persisted so a restart does not lose it.
@@ -1360,11 +1361,24 @@ def main():
         "Antigravity Switcher",
         pystray.Menu(
             pystray.MenuItem("Open Switcher", api.toggle, default=True),
+            pystray.MenuItem(
+                "Floating Widget",
+                lambda i, it: api._widget and api._widget.toggle(),
+                checked=lambda it: bool(api._widget and api._widget.is_visible()),
+            ),
             pystray.MenuItem("Refresh Usage", lambda i, it: threading.Thread(target=api.get_accounts, args=(True,), daemon=True).start()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", lambda i, it: api.quit()),
         ),
     )
+    try:
+        import floating_widget
+
+        api._widget = floating_widget.FloatingWidget(api)
+        api._widget.start()
+        logging.info("[INFO] floating widget started visible=%s", api._widget.is_visible())
+    except Exception as exc:
+        logging.warning("[WARN] failed to start floating widget: %s", exc)
     api._icon.run_detached()
     _start_tray_watchdog(api._icon)
     _start_failover_monitor(api)
