@@ -28,9 +28,12 @@ WS_EX_TRANSPARENT = 0x00000020
 
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
+HWND_TOP = 0
 HWND_TOPMOST = -1
+GW_HWNDPREV = 3
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 
@@ -153,6 +156,8 @@ u32.UpdateLayeredWindow.restype = wintypes.BOOL
 u32.SetWindowPos.argtypes = [
     wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
 ]
+u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+u32.GetWindow.restype = wintypes.HWND
 u32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 u32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
 u32.GetDC.argtypes = [wintypes.HWND]
@@ -455,6 +460,16 @@ def _find_antigravity_window():
     return candidates[0][2], candidates[0][3]
 
 
+def _window_above(hwnd: int, skip):
+    """Return the first sibling HWND immediately above hwnd that is not in skip, or 0 for top."""
+    cur = u32.GetWindow(hwnd, GW_HWNDPREV)
+    hops = 0
+    while cur and cur in skip and hops < 16:
+        cur = u32.GetWindow(cur, GW_HWNDPREV)
+        hops += 1
+    return cur or HWND_TOP
+
+
 class FloatingWidget:
     """Thread-safe controller for the LGL-style dual-ring overlay scoped to Antigravity."""
 
@@ -510,18 +525,25 @@ class FloatingWidget:
             raw_y = t + self._rel_y
         return self._clamp_to_rect(raw_x, raw_y, rect)
 
-    def _set_orb_shown(self, show: bool):
+    def _set_orb_shown(self, show: bool, insert_after=None, force_pos: bool = False):
         if not self._orb_hwnd:
             return
         if show:
-            if not self._shown_now:
+            was_hidden = not self._shown_now
+            if was_hidden:
                 self._refresh_from_api(force=True)
                 u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
                 self._shown_now = True
-            u32.SetWindowPos(
-                self._orb_hwnd, HWND_TOPMOST, self._x, self._y, ORB_SIZE, ORB_SIZE,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
+            flags = SWP_NOACTIVATE | SWP_SHOWWINDOW
+            if insert_after is None:
+                flags |= SWP_NOZORDER
+                target_after = HWND_TOP
+            else:
+                target_after = insert_after
+            if was_hidden or force_pos or insert_after is not None:
+                u32.SetWindowPos(
+                    self._orb_hwnd, target_after, self._x, self._y, ORB_SIZE, ORB_SIZE, flags,
+                )
         else:
             if self._shown_now:
                 self._hovering = False
@@ -531,7 +553,7 @@ class FloatingWidget:
                 self._shown_now = False
 
     def _sync_to_antigravity(self):
-        """Show/hide and anchor the orb strictly inside the active Antigravity window."""
+        """Show/hide and keep the orb layered directly above Antigravity (even when unfocused)."""
         if not self._visible or not self._orb_hwnd:
             self._set_orb_shown(False)
             return
@@ -543,31 +565,25 @@ class FloatingWidget:
             self._set_orb_shown(False)
             return
 
-        fg = u32.GetForegroundWindow()
-        popup_hwnd = 0
-        try:
-            popup_hwnd = self.api._get_hwnd()
-        except Exception:
-            pass
-
-        allowed_fg = (agy_hwnd, self._orb_hwnd, self._tip_hwnd, popup_hwnd)
-        is_agy_active = (fg in allowed_fg) or self._dragging
-        if not is_agy_active:
-            self._agy_hwnd = agy_hwnd
-            self._agy_rect = rect
-            self._set_orb_shown(False)
-            return
-
         self._agy_hwnd = agy_hwnd
         self._agy_rect = rect
 
+        moved = False
         if not self._dragging:
             nx, ny = self._compute_pos_in_agy(rect)
             moved = (nx != self._x or ny != self._y)
             self._x, self._y = nx, ny
             if moved and self._hovering:
                 self._show_tooltip()
-        self._set_orb_shown(True)
+
+        # Keep the orb directly above AGY in Z-order so it stays visible when AGY is unfocused
+        # on another monitor or side-by-side, yet naturally goes behind windows covering AGY.
+        prev_above_agy = _window_above(agy_hwnd, {self._orb_hwnd, self._tip_hwnd})
+        immediate_prev = u32.GetWindow(agy_hwnd, GW_HWNDPREV)
+        already_ordered = immediate_prev in (self._orb_hwnd, self._tip_hwnd)
+        insert_after = None if already_ordered else prev_above_agy
+
+        self._set_orb_shown(True, insert_after=insert_after, force_pos=moved)
 
     def is_visible(self) -> bool:
         return self._visible
@@ -632,7 +648,8 @@ class FloatingWidget:
         ty = self._y + (ORB_SIZE - th) // 2
         ty = max(top + 6, min(bottom - th - 6, ty))
         _apply_layered_image(self._tip_hwnd, tip_img, tx, ty)
-        u32.ShowWindow(self._tip_hwnd, SW_SHOWNOACTIVATE)
+        insert_after = _window_above(self._orb_hwnd, {self._tip_hwnd}) if self._orb_hwnd else HWND_TOP
+        u32.SetWindowPos(self._tip_hwnd, insert_after, tx, ty, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW)
 
     def _hide_tooltip(self):
         if self._tip_hwnd:
@@ -685,7 +702,7 @@ class FloatingWidget:
                         self._win_start[1] + dy,
                         rect,
                     )
-                    u32.SetWindowPos(hwnd, HWND_TOPMOST, self._x, self._y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
+                    u32.SetWindowPos(hwnd, HWND_TOP, self._x, self._y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
                 else:
                     if not self._tracking_leave:
                         tme = TRACKMOUSEEVENT(ctypes.sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0)
@@ -754,8 +771,8 @@ class FloatingWidget:
         wc_t.lpszClassName = tip_cls
         u32.RegisterClassExW(ctypes.byref(wc_t))
 
-        ex_orb = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-        ex_tip = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+        ex_orb = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        ex_tip = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
 
         self._orb_hwnd = u32.CreateWindowExW(
             ex_orb, orb_cls, "AGWidget", WS_POPUP,
@@ -770,7 +787,7 @@ class FloatingWidget:
         self._sync_to_antigravity()
 
         u32.SetTimer(self._orb_hwnd, TIMER_REFRESH, 10000, None)
-        u32.SetTimer(self._orb_hwnd, TIMER_FOLLOW, 200, None)
+        u32.SetTimer(self._orb_hwnd, TIMER_FOLLOW, 100, None)
         self._ready.set()
 
         msg = wintypes.MSG()
