@@ -1,8 +1,8 @@
 """Native Win32 layered floating widget (Android LGL-style dual-ring overlay).
 
-Outer ring: 5h remaining quota.
-Inner ring: 7D (Weekly) remaining quota.
-Center: compact countdowns (top = 5h CD, bottom = 7D CD).
+Outer ring: 7D (Weekly) remaining quota.
+Inner ring: 5h remaining quota.
+Center: compact countdowns (top = 7D CD, bottom = 5h CD).
 Hover tooltip: active account label plus full time remaining.
 Zero extra dependencies: uses ctypes (Win32 UpdateLayeredWindow) and Pillow.
 """
@@ -36,6 +36,15 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
+SWP_NOOWNERZORDER = 0x0200
+
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MINIMIZESTART = 0x0016
+EVENT_SYSTEM_MINIMIZEEND = 0x0017
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+OBJID_WINDOW = 0
 
 WM_DESTROY = 0x0002
 WM_LBUTTONDOWN = 0x0201
@@ -69,6 +78,16 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TIMER_REFRESH = 1
 TIMER_FOLLOW = 2
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None,
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.HWND,
+    wintypes.LONG,
+    wintypes.LONG,
+    wintypes.DWORD,
+    wintypes.DWORD,
+)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -158,6 +177,13 @@ u32.SetWindowPos.argtypes = [
 ]
 u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 u32.GetWindow.restype = wintypes.HWND
+u32.SetWinEventHook.argtypes = [
+    wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, WINEVENTPROC,
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+]
+u32.SetWinEventHook.restype = wintypes.HANDLE
+u32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+u32.UnhookWinEvent.restype = wintypes.BOOL
 u32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 u32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
 u32.GetDC.argtypes = [wintypes.HWND]
@@ -265,14 +291,14 @@ def _render_orb_image(size: int, h5, wk, h5_reset: str, wk_reset: str) -> Image.
         else:
             d.arc(box, -90, -90 + span, fill=col, width=width)
 
-    draw_arc_pct(o_box, h5, sw_outer)
-    draw_arc_pct(i_box, wk, sw_inner)
+    draw_arc_pct(o_box, wk, sw_outer)
+    draw_arc_pct(i_box, h5, sw_inner)
 
-    # Center stacked countdown (top = 5h, bottom = 7D)
-    top_txt = _compact_cd(h5_reset, h5)
-    bot_txt = _compact_cd(wk_reset, wk)
-    top_col = (252, 165, 165, 255) if (h5 is not None and h5 < 25) else (248, 250, 252, 255)
-    bot_col = (252, 165, 165, 255) if (wk is not None and wk < 25) else (203, 213, 225, 255)
+    # Center stacked countdown (top = 7D/Week, bottom = 5h)
+    top_txt = _compact_cd(wk_reset, wk)
+    bot_txt = _compact_cd(h5_reset, h5)
+    top_col = (252, 165, 165, 255) if (wk is not None and wk < 25) else (248, 250, 252, 255)
+    bot_col = (252, 165, 165, 255) if (h5 is not None and h5 < 25) else (203, 213, 225, 255)
 
     f_top = _load_font(True, int(round(13.5 * ss)))
     f_bot = _load_font(True, int(round(11.5 * ss)))
@@ -305,8 +331,8 @@ def _render_tooltip_image(label: str, h5, wk, h5_reset: str, wk_reset: str) -> I
 
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
     tw_title = probe.textlength(f"●  {label}", font=f_title)
-    tw_r1 = probe.textlength("5h (Outer)", font=f_row) + 18 * ss + probe.textlength(h5_val, font=f_row_b)
-    tw_r2 = probe.textlength("7D (Inner)", font=f_row) + 18 * ss + probe.textlength(wk_val, font=f_row_b)
+    tw_r1 = probe.textlength("7D (Outer)", font=f_row) + 18 * ss + probe.textlength(wk_val, font=f_row_b)
+    tw_r2 = probe.textlength("5h (Inner)", font=f_row) + 18 * ss + probe.textlength(h5_val, font=f_row_b)
     tw_hint = probe.textlength(hint_txt, font=f_hint)
 
     inner_w = int(math.ceil(max(tw_title, tw_r1, tw_r2, tw_hint, 175 * ss)))
@@ -328,12 +354,12 @@ def _render_tooltip_image(label: str, h5, wk, h5_reset: str, wk_reset: str) -> I
     d.text((pad_x + 11 * ss, y), label, font=f_title, fill=(56, 189, 248, 255))
     y += 19 * ss
 
-    d.text((pad_x, y), "5h (Outer)", font=f_row, fill=(156, 163, 175, 255))
-    d.text((w - pad_x, y), h5_val, font=f_row_b, fill=_color_for_pct(h5) if h5 is not None and h5 < 25 else (244, 244, 245, 255), anchor="ra")
+    d.text((pad_x, y), "7D (Outer)", font=f_row, fill=(156, 163, 175, 255))
+    d.text((w - pad_x, y), wk_val, font=f_row_b, fill=_color_for_pct(wk) if wk is not None and wk < 25 else (244, 244, 245, 255), anchor="ra")
     y += 17 * ss
 
-    d.text((pad_x, y), "7D (Inner)", font=f_row, fill=(156, 163, 175, 255))
-    d.text((w - pad_x, y), wk_val, font=f_row_b, fill=_color_for_pct(wk) if wk is not None and wk < 25 else (244, 244, 245, 255), anchor="ra")
+    d.text((pad_x, y), "5h (Inner)", font=f_row, fill=(156, 163, 175, 255))
+    d.text((w - pad_x, y), h5_val, font=f_row_b, fill=_color_for_pct(h5) if h5 is not None and h5 < 25 else (244, 244, 245, 255), anchor="ra")
     y += 17 * ss
 
     d.text((pad_x, y + 2 * ss), hint_txt, font=f_hint, fill=(113, 113, 122, 255))
@@ -461,13 +487,29 @@ def _find_antigravity_window():
 
 
 def _window_above(hwnd: int, skip):
-    """Return the first sibling HWND immediately above hwnd that is not in skip, or 0 for top."""
+    """Return the first visible sibling HWND above hwnd that is not in skip, or HWND_TOP."""
     cur = u32.GetWindow(hwnd, GW_HWNDPREV)
     hops = 0
-    while cur and cur in skip and hops < 16:
+    while cur and hops < 64:
+        if cur not in skip and u32.IsWindowVisible(cur):
+            return cur
         cur = u32.GetWindow(cur, GW_HWNDPREV)
         hops += 1
-    return cur or HWND_TOP
+    return HWND_TOP
+
+
+def _is_immediately_above(target_hwnd: int, orb_hwnd: int, tip_hwnd: int) -> bool:
+    """Return True if orb_hwnd is the first visible window above target_hwnd (ignoring tip_hwnd)."""
+    cur = u32.GetWindow(target_hwnd, GW_HWNDPREV)
+    hops = 0
+    while cur and hops < 64:
+        if cur == orb_hwnd:
+            return True
+        if cur != tip_hwnd and u32.IsWindowVisible(cur):
+            return False
+        cur = u32.GetWindow(cur, GW_HWNDPREV)
+        hops += 1
+    return False
 
 
 class FloatingWidget:
@@ -495,6 +537,8 @@ class FloatingWidget:
         self._ready = threading.Event()
         self._wndproc_ref = None
         self._tip_wndproc_ref = None
+        self._winevent_proc_ref = None
+        self._event_hooks = []
         self._state = {"label": "No account", "h5": None, "wk": None, "h5_reset": None, "wk_reset": None}
 
         s = self.api._load_settings()
@@ -534,16 +578,21 @@ class FloatingWidget:
                 self._refresh_from_api(force=True)
                 u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
                 self._shown_now = True
-            flags = SWP_NOACTIVATE | SWP_SHOWWINDOW
+            if not (was_hidden or force_pos or insert_after is not None):
+                return
+            flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE
+            if was_hidden:
+                flags |= SWP_SHOWWINDOW
+            if not (was_hidden or force_pos):
+                flags |= SWP_NOMOVE
             if insert_after is None:
                 flags |= SWP_NOZORDER
                 target_after = HWND_TOP
             else:
                 target_after = insert_after
-            if was_hidden or force_pos or insert_after is not None:
-                u32.SetWindowPos(
-                    self._orb_hwnd, target_after, self._x, self._y, ORB_SIZE, ORB_SIZE, flags,
-                )
+            u32.SetWindowPos(
+                self._orb_hwnd, target_after, self._x, self._y, ORB_SIZE, ORB_SIZE, flags,
+            )
         else:
             if self._shown_now:
                 self._hovering = False
@@ -576,12 +625,10 @@ class FloatingWidget:
             if moved and self._hovering:
                 self._show_tooltip()
 
-        # Keep the orb directly above AGY in Z-order so it stays visible when AGY is unfocused
-        # on another monitor or side-by-side, yet naturally goes behind windows covering AGY.
-        prev_above_agy = _window_above(agy_hwnd, {self._orb_hwnd, self._tip_hwnd})
-        immediate_prev = u32.GetWindow(agy_hwnd, GW_HWNDPREV)
-        already_ordered = immediate_prev in (self._orb_hwnd, self._tip_hwnd)
-        insert_after = None if already_ordered else prev_above_agy
+        # Keep the orb directly above AGY in Z-order (ignoring invisible helper windows like IME)
+        # so it stays visible when unfocused and avoids periodic Z-order churn / flicker.
+        already_ordered = _is_immediately_above(agy_hwnd, self._orb_hwnd, self._tip_hwnd)
+        insert_after = None if already_ordered else _window_above(agy_hwnd, {self._orb_hwnd, self._tip_hwnd})
 
         self._set_orb_shown(True, insert_after=insert_after, force_pos=moved)
 
@@ -745,6 +792,10 @@ class FloatingWidget:
                     self._sync_to_antigravity()
                 return 0
             if msg == WM_DESTROY:
+                for hh in self._event_hooks:
+                    if hh:
+                        u32.UnhookWinEvent(hh)
+                self._event_hooks.clear()
                 u32.PostQuitMessage(0)
                 return 0
             return u32.DefWindowProcW(hwnd, msg, wp, lp)
@@ -786,8 +837,26 @@ class FloatingWidget:
         self._refresh_from_api(force=True)
         self._sync_to_antigravity()
 
+        # Event-driven hooks so focus/minimize/move changes sync immediately without timer flicker.
+        def _on_win_event(h_hook, event, hwnd, id_obj, id_child, thread_id, event_time):
+            if event == EVENT_OBJECT_LOCATIONCHANGE:
+                if id_obj != OBJID_WINDOW or not hwnd or hwnd != self._agy_hwnd:
+                    return
+            self._sync_to_antigravity()
+
+        self._winevent_proc_ref = WINEVENTPROC(_on_win_event)
+        hook_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        for ev_min, ev_max in (
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        ):
+            hh = u32.SetWinEventHook(ev_min, ev_max, 0, self._winevent_proc_ref, 0, 0, hook_flags)
+            if hh:
+                self._event_hooks.append(hh)
+
         u32.SetTimer(self._orb_hwnd, TIMER_REFRESH, 10000, None)
-        u32.SetTimer(self._orb_hwnd, TIMER_FOLLOW, 100, None)
+        u32.SetTimer(self._orb_hwnd, TIMER_FOLLOW, 200, None)
         self._ready.set()
 
         msg = wintypes.MSG()
