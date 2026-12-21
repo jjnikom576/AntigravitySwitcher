@@ -59,6 +59,13 @@ IDC_HAND = 32649
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 g32 = ctypes.WinDLL("gdi32", use_last_error=True)
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi")
+
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TIMER_REFRESH = 1
+TIMER_FOLLOW = 2
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -383,16 +390,86 @@ def _get_work_area():
     return rect.left, rect.top, rect.right, rect.bottom
 
 
+def _get_window_rect(hwnd: int):
+    rect = wintypes.RECT()
+    res = dwmapi.DwmGetWindowAttribute(
+        wintypes.HWND(hwnd),
+        wintypes.DWORD(DWMWA_EXTENDED_FRAME_BOUNDS),
+        ctypes.byref(rect),
+        ctypes.sizeof(rect),
+    )
+    if res != 0:
+        u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+_PID_EXE_CACHE = {}
+
+
+def _is_antigravity_pid(pid: int) -> bool:
+    if not pid:
+        return False
+    cached = _PID_EXE_CACHE.get(pid)
+    if cached is not None:
+        return cached
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    is_agy = False
+    if h:
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            sz = wintypes.DWORD(512)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                is_agy = buf.value.lower().endswith("\\antigravity.exe")
+        finally:
+            k32.CloseHandle(h)
+    if len(_PID_EXE_CACHE) > 256:
+        _PID_EXE_CACHE.clear()
+    _PID_EXE_CACHE[pid] = is_agy
+    return is_agy
+
+
+def _find_antigravity_window():
+    """Return (hwnd, (left, top, right, bottom)) for the main visible Antigravity window, or (0, None)."""
+    fg = u32.GetForegroundWindow()
+    candidates = []
+
+    @WNDENUMPROC
+    def _cb(hwnd, lp):
+        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not _is_antigravity_pid(pid.value):
+            return True
+        l, t, r, b = _get_window_rect(hwnd)
+        w, h = r - l, b - t
+        if w < 300 or h < 200:
+            return True
+        candidates.append((hwnd == fg, w * h, hwnd, (l, t, r, b)))
+        return True
+
+    u32.EnumWindows(_cb, 0)
+    if not candidates:
+        return 0, None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2], candidates[0][3]
+
+
 class FloatingWidget:
-    """Thread-safe controller for the LGL-style dual-ring desktop overlay widget."""
+    """Thread-safe controller for the LGL-style dual-ring overlay scoped to Antigravity."""
 
     def __init__(self, api):
         self.api = api
         self._orb_hwnd = 0
         self._tip_hwnd = 0
         self._visible = bool(self.api._load_settings().get("widget_visible", True))
-        self._x = None
-        self._y = None
+        self._shown_now = False
+        self._agy_hwnd = 0
+        self._agy_rect = None
+        self._x = 0
+        self._y = 0
+        self._rel_x = None
+        self._rel_y = None
         self._dragging = False
         self._drag_moved = False
         self._drag_start = (0, 0)
@@ -405,16 +482,92 @@ class FloatingWidget:
         self._tip_wndproc_ref = None
         self._state = {"label": "No account", "h5": None, "wk": None, "h5_reset": None, "wk_reset": None}
 
-        left, top, right, bottom = _get_work_area()
         s = self.api._load_settings()
-        sx = s.get("widget_x")
-        sy = s.get("widget_y")
-        if isinstance(sx, (int, float)) and isinstance(sy, (int, float)):
-            self._x = int(max(left, min(right - ORB_SIZE, sx)))
-            self._y = int(max(top, min(bottom - ORB_SIZE, sy)))
+        rx = s.get("widget_rel_x")
+        ry = s.get("widget_rel_y")
+        if isinstance(rx, (int, float)) and isinstance(ry, (int, float)):
+            self._rel_x = int(rx)
+            self._rel_y = int(ry)
+
+    def _clamp_to_rect(self, x: int, y: int, rect):
+        l, t, r, b = rect
+        pad_side = 6
+        pad_top = 38  # keep clear of Antigravity titlebar buttons
+        pad_bot = 6
+        min_x = l + pad_side
+        max_x = max(min_x, r - ORB_SIZE - pad_side)
+        min_y = t + pad_top
+        max_y = max(min_y, b - ORB_SIZE - pad_bot)
+        return int(max(min_x, min(max_x, x))), int(max(min_y, min(max_y, y)))
+
+    def _compute_pos_in_agy(self, rect):
+        l, t, r, b = rect
+        if self._rel_x is None or self._rel_y is None:
+            raw_x = r - ORB_SIZE - 26
+            raw_y = t + 90
         else:
-            self._x = right - ORB_SIZE - 28
-            self._y = top + 120
+            raw_x = l + self._rel_x
+            raw_y = t + self._rel_y
+        return self._clamp_to_rect(raw_x, raw_y, rect)
+
+    def _set_orb_shown(self, show: bool):
+        if not self._orb_hwnd:
+            return
+        if show:
+            if not self._shown_now:
+                self._refresh_from_api(force=True)
+                u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
+                self._shown_now = True
+            u32.SetWindowPos(
+                self._orb_hwnd, HWND_TOPMOST, self._x, self._y, ORB_SIZE, ORB_SIZE,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        else:
+            if self._shown_now:
+                self._hovering = False
+                self._tracking_leave = False
+                self._hide_tooltip()
+                u32.ShowWindow(self._orb_hwnd, SW_HIDE)
+                self._shown_now = False
+
+    def _sync_to_antigravity(self):
+        """Show/hide and anchor the orb strictly inside the active Antigravity window."""
+        if not self._visible or not self._orb_hwnd:
+            self._set_orb_shown(False)
+            return
+
+        agy_hwnd, rect = _find_antigravity_window()
+        if not agy_hwnd or not rect:
+            self._agy_hwnd = 0
+            self._agy_rect = None
+            self._set_orb_shown(False)
+            return
+
+        fg = u32.GetForegroundWindow()
+        popup_hwnd = 0
+        try:
+            popup_hwnd = self.api._get_hwnd()
+        except Exception:
+            pass
+
+        allowed_fg = (agy_hwnd, self._orb_hwnd, self._tip_hwnd, popup_hwnd)
+        is_agy_active = (fg in allowed_fg) or self._dragging
+        if not is_agy_active:
+            self._agy_hwnd = agy_hwnd
+            self._agy_rect = rect
+            self._set_orb_shown(False)
+            return
+
+        self._agy_hwnd = agy_hwnd
+        self._agy_rect = rect
+
+        if not self._dragging:
+            nx, ny = self._compute_pos_in_agy(rect)
+            moved = (nx != self._x or ny != self._y)
+            self._x, self._y = nx, ny
+            if moved and self._hovering:
+                self._show_tooltip()
+        self._set_orb_shown(True)
 
     def is_visible(self) -> bool:
         return self._visible
@@ -425,13 +578,7 @@ class FloatingWidget:
         s["widget_visible"] = self._visible
         self.api._save_settings(s)
         if self._orb_hwnd:
-            if self._visible:
-                self._refresh_from_api(force=True)
-                u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
-                u32.SetWindowPos(self._orb_hwnd, HWND_TOPMOST, self._x, self._y, ORB_SIZE, ORB_SIZE, SWP_NOACTIVATE | SWP_SHOWWINDOW)
-            else:
-                self._hide_tooltip()
-                u32.ShowWindow(self._orb_hwnd, SW_HIDE)
+            self._sync_to_antigravity()
 
     def toggle(self, *_):
         self.set_visible(not self._visible)
@@ -477,10 +624,11 @@ class FloatingWidget:
         st = self._state
         tip_img = _render_tooltip_image(st["label"], st["h5"], st["wk"], st["h5_reset"], st["wk_reset"])
         tw, th = tip_img.size
-        left, top, right, bottom = _get_work_area()
+        left, top, right, bottom = self._agy_rect if self._agy_rect else _get_work_area()
         tx = self._x - tw - 10
         if tx < left + 8:
             tx = self._x + ORB_SIZE + 10
+        tx = max(left + 6, min(right - tw - 6, tx))
         ty = self._y + (ORB_SIZE - th) // 2
         ty = max(top + 6, min(bottom - th - 6, ty))
         _apply_layered_image(self._tip_hwnd, tip_img, tx, ty)
@@ -531,9 +679,12 @@ class FloatingWidget:
                     dy = pt.y - self._drag_start[1]
                     if abs(dx) >= 4 or abs(dy) >= 4:
                         self._drag_moved = True
-                    left, top, right, bottom = _get_work_area()
-                    self._x = int(max(left, min(right - ORB_SIZE, self._win_start[0] + dx)))
-                    self._y = int(max(top, min(bottom - ORB_SIZE, self._win_start[1] + dy)))
+                    rect = self._agy_rect if self._agy_rect else _get_work_area()
+                    self._x, self._y = self._clamp_to_rect(
+                        self._win_start[0] + dx,
+                        self._win_start[1] + dy,
+                        rect,
+                    )
                     u32.SetWindowPos(hwnd, HWND_TOPMOST, self._x, self._y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
                 else:
                     if not self._tracking_leave:
@@ -554,9 +705,13 @@ class FloatingWidget:
                     self._dragging = False
                     u32.ReleaseCapture()
                     if self._drag_moved:
+                        if self._agy_rect:
+                            self._rel_x = self._x - self._agy_rect[0]
+                            self._rel_y = self._y - self._agy_rect[1]
                         s = self.api._load_settings()
-                        s["widget_x"] = self._x
-                        s["widget_y"] = self._y
+                        if self._rel_x is not None and self._rel_y is not None:
+                            s["widget_rel_x"] = self._rel_x
+                            s["widget_rel_y"] = self._rel_y
                         self.api._save_settings(s)
                     else:
                         threading.Thread(target=self.api.toggle, daemon=True).start()
@@ -566,8 +721,11 @@ class FloatingWidget:
                 self._show_context_menu(hwnd)
                 return 0
             if msg == WM_TIMER:
-                if self._visible:
-                    self._refresh_from_api(force=False)
+                if wp == TIMER_REFRESH:
+                    if self._visible and self._shown_now:
+                        self._refresh_from_api(force=False)
+                elif wp == TIMER_FOLLOW:
+                    self._sync_to_antigravity()
                 return 0
             if msg == WM_DESTROY:
                 u32.PostQuitMessage(0)
@@ -609,10 +767,10 @@ class FloatingWidget:
         )
 
         self._refresh_from_api(force=True)
-        if self._visible:
-            u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
+        self._sync_to_antigravity()
 
-        u32.SetTimer(self._orb_hwnd, 1, 10000, None)
+        u32.SetTimer(self._orb_hwnd, TIMER_REFRESH, 10000, None)
+        u32.SetTimer(self._orb_hwnd, TIMER_FOLLOW, 200, None)
         self._ready.set()
 
         msg = wintypes.MSG()
