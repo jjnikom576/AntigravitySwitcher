@@ -47,6 +47,8 @@ WINEVENT_SKIPOWNPROCESS = 0x0002
 OBJID_WINDOW = 0
 
 WM_DESTROY = 0x0002
+WM_DISPLAYCHANGE = 0x007E
+WM_DPICHANGED = 0x02E0
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_MOUSEMOVE = 0x0200
@@ -177,6 +179,11 @@ u32.SetWindowPos.argtypes = [
 ]
 u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 u32.GetWindow.restype = wintypes.HWND
+try:
+    u32.GetDpiForWindow.argtypes = [wintypes.HWND]
+    u32.GetDpiForWindow.restype = wintypes.UINT
+except AttributeError:
+    pass
 u32.SetWinEventHook.argtypes = [
     wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, WINEVENTPROC,
     wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
@@ -203,8 +210,21 @@ g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 k32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
-ORB_SIZE = 68
+ORB_BASE_SIZE = 74
+ORB_SIZE = ORB_BASE_SIZE
 SUPERSAMPLE = 3
+
+
+def _get_dpi_scale(hwnd: int) -> float:
+    """Return DPI scale factor (1.0 at 96 DPI, 2.0 at 192 DPI) for hwnd's coordinate space."""
+    if hwnd:
+        try:
+            dpi = u32.GetDpiForWindow(hwnd)
+            if dpi and dpi >= 72:
+                return max(1.0, min(3.0, dpi / 96.0))
+        except Exception:
+            pass
+    return 1.0
 
 
 def _load_font(bold: bool, size: int):
@@ -260,16 +280,17 @@ def _full_cd(reset_str: str, pct) -> str:
 def _render_orb_image(size: int, h5, wk, h5_reset: str, wk_reset: str) -> Image.Image:
     ss = SUPERSAMPLE
     w = size * ss
+    u = (size / 68.0) * ss
     img = Image.new("RGBA", (w, w), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
-    pad = 2 * ss
+    pad = int(round(2 * u))
     # Dark glass circle background + subtle rim
-    d.ellipse((pad, pad, w - pad, w - pad), fill=(16, 17, 22, 232), outline=(255, 255, 255, 42), width=ss)
+    d.ellipse((pad, pad, w - pad, w - pad), fill=(16, 17, 22, 232), outline=(255, 255, 255, 42), width=max(1, int(round(u))))
 
-    sw_outer = int(round(4.6 * ss))
-    sw_inner = int(round(3.8 * ss))
-    gap = int(round(2.4 * ss))
+    sw_outer = int(round(4.6 * u))
+    sw_inner = int(round(3.8 * u))
+    gap = int(round(2.4 * u))
 
     o_box = (pad + sw_outer, pad + sw_outer, w - pad - sw_outer, w - pad - sw_outer)
     inset_i = pad + sw_outer + sw_outer + gap
@@ -300,30 +321,31 @@ def _render_orb_image(size: int, h5, wk, h5_reset: str, wk_reset: str) -> Image.
     top_col = (252, 165, 165, 255) if (wk is not None and wk < 25) else (248, 250, 252, 255)
     bot_col = (252, 165, 165, 255) if (h5 is not None and h5 < 25) else (203, 213, 225, 255)
 
-    f_top = _load_font(True, int(round(13.5 * ss)))
-    f_bot = _load_font(True, int(round(11.5 * ss)))
+    f_top = _load_font(True, max(10, int(round(13.5 * u))))
+    f_bot = _load_font(True, max(9, int(round(11.5 * u))))
     cx = w // 2
     cy = w // 2
 
     # Divider hairline
-    div_half = int(round(9 * ss))
-    d.line((cx - div_half, cy, cx + div_half, cy), fill=(255, 255, 255, 48), width=ss)
+    div_half = int(round(9 * u))
+    d.line((cx - div_half, cy, cx + div_half, cy), fill=(255, 255, 255, 48), width=max(1, int(round(u))))
 
-    d.text((cx, cy - int(round(2.5 * ss))), top_txt, font=f_top, fill=top_col, anchor="mb")
-    d.text((cx, cy + int(round(3.0 * ss))), bot_txt, font=f_bot, fill=bot_col, anchor="mt")
+    d.text((cx, cy - int(round(2.5 * u))), top_txt, font=f_top, fill=top_col, anchor="mb")
+    d.text((cx, cy + int(round(3.0 * u))), bot_txt, font=f_bot, fill=bot_col, anchor="mt")
 
     resampling = getattr(Image, "Resampling", Image).LANCZOS
     return img.resize((size, size), resampling)
 
 
-def _render_tooltip_image(label: str, h5, wk, h5_reset: str, wk_reset: str) -> Image.Image:
+def _render_tooltip_image(label: str, h5, wk, h5_reset: str, wk_reset: str, scale: float = 1.0) -> Image.Image:
     ss = 2
-    pad_x = 12 * ss
-    pad_y = 9 * ss
-    f_title = _load_font(True, 12 * ss)
-    f_row = _load_font(False, 11 * ss)
-    f_row_b = _load_font(True, 11 * ss)
-    f_hint = _load_font(False, 10 * ss)
+    u = ss * max(1.0, float(scale))
+    pad_x = int(round(12 * u))
+    pad_y = int(round(9 * u))
+    f_title = _load_font(True, max(10, int(round(12 * u))))
+    f_row = _load_font(False, max(9, int(round(11 * u))))
+    f_row_b = _load_font(True, max(9, int(round(11 * u))))
+    f_hint = _load_font(False, max(8, int(round(10 * u))))
 
     h5_val = f"{round(h5)}%  ·  {_full_cd(h5_reset, h5)}" if h5 is not None else "No data"
     wk_val = f"{round(wk)}%  ·  {_full_cd(wk_reset, wk)}" if wk is not None else "No data"
@@ -331,41 +353,41 @@ def _render_tooltip_image(label: str, h5, wk, h5_reset: str, wk_reset: str) -> I
 
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
     tw_title = probe.textlength(f"●  {label}", font=f_title)
-    tw_r1 = probe.textlength("7D (Outer)", font=f_row) + 18 * ss + probe.textlength(wk_val, font=f_row_b)
-    tw_r2 = probe.textlength("5h (Inner)", font=f_row) + 18 * ss + probe.textlength(h5_val, font=f_row_b)
+    tw_r1 = probe.textlength("7D (Outer)", font=f_row) + 18 * u + probe.textlength(wk_val, font=f_row_b)
+    tw_r2 = probe.textlength("5h (Inner)", font=f_row) + 18 * u + probe.textlength(h5_val, font=f_row_b)
     tw_hint = probe.textlength(hint_txt, font=f_hint)
 
-    inner_w = int(math.ceil(max(tw_title, tw_r1, tw_r2, tw_hint, 175 * ss)))
+    inner_w = int(math.ceil(max(tw_title, tw_r1, tw_r2, tw_hint, 175 * u)))
     w = inner_w + pad_x * 2
-    h = int(pad_y * 2 + 19 * ss + 17 * ss + 17 * ss + 17 * ss)
+    h = int(round(pad_y * 2 + 19 * u + 17 * u + 17 * u + 17 * u))
 
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle(
         (1, 1, w - 2, h - 2),
-        radius=10 * ss,
+        radius=int(round(10 * u)),
         fill=(18, 19, 24, 246),
         outline=(255, 255, 255, 38),
-        width=ss,
+        width=max(1, int(round(u * 0.5))),
     )
 
     y = pad_y
-    d.ellipse((pad_x, y + 4 * ss, pad_x + 6 * ss, y + 10 * ss), fill=(56, 189, 248, 255))
-    d.text((pad_x + 11 * ss, y), label, font=f_title, fill=(56, 189, 248, 255))
-    y += 19 * ss
+    d.ellipse((pad_x, y + int(round(4 * u)), pad_x + int(round(6 * u)), y + int(round(10 * u))), fill=(56, 189, 248, 255))
+    d.text((pad_x + int(round(11 * u)), y), label, font=f_title, fill=(56, 189, 248, 255))
+    y += int(round(19 * u))
 
     d.text((pad_x, y), "7D (Outer)", font=f_row, fill=(156, 163, 175, 255))
     d.text((w - pad_x, y), wk_val, font=f_row_b, fill=_color_for_pct(wk) if wk is not None and wk < 25 else (244, 244, 245, 255), anchor="ra")
-    y += 17 * ss
+    y += int(round(17 * u))
 
     d.text((pad_x, y), "5h (Inner)", font=f_row, fill=(156, 163, 175, 255))
     d.text((w - pad_x, y), h5_val, font=f_row_b, fill=_color_for_pct(h5) if h5 is not None and h5 < 25 else (244, 244, 245, 255), anchor="ra")
-    y += 17 * ss
+    y += int(round(17 * u))
 
-    d.text((pad_x, y + 2 * ss), hint_txt, font=f_hint, fill=(113, 113, 122, 255))
+    d.text((pad_x, y + int(round(2 * u))), hint_txt, font=f_hint, fill=(113, 113, 122, 255))
 
     resampling = getattr(Image, "Resampling", Image).LANCZOS
-    return img.resize((w // ss, h // ss), resampling)
+    return img.resize((max(1, w // ss), max(1, h // ss)), resampling)
 
 
 def _apply_layered_image(hwnd: int, pil_img: Image.Image, x: int, y: int):
@@ -518,6 +540,8 @@ class FloatingWidget:
         self._shown_now = False
         self._agy_hwnd = 0
         self._agy_rect = None
+        self._scale = 1.0
+        self._orb_size = ORB_BASE_SIZE
         self._x = 0
         self._y = 0
         self._rel_x = None
@@ -543,39 +567,56 @@ class FloatingWidget:
             self._rel_x = int(rx)
             self._rel_y = int(ry)
 
+    def _update_dpi_scale(self) -> bool:
+        """Refresh DPI scale for the orb window; return True if size changed."""
+        new_scale = _get_dpi_scale(self._orb_hwnd)
+        new_size = int(round(ORB_BASE_SIZE * new_scale))
+        if abs(new_scale - self._scale) > 0.01 or new_size != self._orb_size:
+            self._scale = new_scale
+            self._orb_size = new_size
+            return True
+        return False
+
     def _clamp_to_rect(self, x: int, y: int, rect):
         l, t, r, b = rect
-        pad_side = 6
-        pad_top = 38  # keep clear of Antigravity titlebar buttons
-        pad_bot = 6
+        sc = self._scale
+        orb_sz = self._orb_size
+        pad_side = int(round(6 * sc))
+        pad_top = int(round(38 * sc))  # keep clear of Antigravity titlebar buttons
+        pad_bot = int(round(6 * sc))
         min_x = l + pad_side
-        max_x = max(min_x, r - ORB_SIZE - pad_side)
+        max_x = max(min_x, r - orb_sz - pad_side)
         min_y = t + pad_top
-        max_y = max(min_y, b - ORB_SIZE - pad_bot)
+        max_y = max(min_y, b - orb_sz - pad_bot)
         return int(max(min_x, min(max_x, x))), int(max(min_y, min(max_y, y)))
 
     def _compute_pos_in_agy(self, rect):
         l, t, r, b = rect
+        sc = self._scale
+        orb_sz = self._orb_size
         if self._rel_x is None or self._rel_y is None:
-            raw_x = r - ORB_SIZE - 26
-            raw_y = t + 90
+            raw_x = r - orb_sz - int(round(26 * sc))
+            raw_y = t + int(round(90 * sc))
         else:
-            raw_x = l + self._rel_x
-            raw_y = t + self._rel_y
+            raw_x = l + int(round(self._rel_x * sc))
+            raw_y = t + int(round(self._rel_y * sc))
         return self._clamp_to_rect(raw_x, raw_y, rect)
 
-    def _set_orb_shown(self, show: bool, insert_after=None, force_pos: bool = False):
+    def _set_orb_shown(self, show: bool, insert_after=None, force_pos: bool = False, force_size: bool = False):
         if not self._orb_hwnd:
             return
         if show:
             was_hidden = not self._shown_now
-            if was_hidden:
+            if was_hidden or force_size:
                 self._refresh_from_api(force=True)
+            if was_hidden:
                 u32.ShowWindow(self._orb_hwnd, SW_SHOWNOACTIVATE)
                 self._shown_now = True
-            if not (was_hidden or force_pos or insert_after is not None):
+            if not (was_hidden or force_pos or force_size or insert_after is not None):
                 return
-            flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE
+            flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            if not (was_hidden or force_size):
+                flags |= SWP_NOSIZE
             if was_hidden:
                 flags |= SWP_SHOWWINDOW
             if not (was_hidden or force_pos):
@@ -586,7 +627,7 @@ class FloatingWidget:
             else:
                 target_after = insert_after
             u32.SetWindowPos(
-                self._orb_hwnd, target_after, self._x, self._y, ORB_SIZE, ORB_SIZE, flags,
+                self._orb_hwnd, target_after, self._x, self._y, self._orb_size, self._orb_size, flags,
             )
         else:
             if self._shown_now:
@@ -601,6 +642,8 @@ class FloatingWidget:
         if not self._visible or not self._orb_hwnd:
             self._set_orb_shown(False)
             return
+
+        dpi_changed = self._update_dpi_scale()
 
         agy_hwnd, rect = _find_antigravity_window()
         if not agy_hwnd or not rect:
@@ -617,7 +660,7 @@ class FloatingWidget:
             nx, ny = self._compute_pos_in_agy(rect)
             moved = (nx != self._x or ny != self._y)
             self._x, self._y = nx, ny
-            if moved and self._hovering:
+            if (moved or dpi_changed) and self._hovering:
                 self._show_tooltip()
 
         # Keep the orb directly above AGY in Z-order (ignoring invisible helper windows like IME)
@@ -625,7 +668,7 @@ class FloatingWidget:
         already_ordered = _is_immediately_above(agy_hwnd, self._orb_hwnd, self._tip_hwnd)
         insert_after = None if already_ordered else _window_above(agy_hwnd, {self._orb_hwnd, self._tip_hwnd})
 
-        self._set_orb_shown(True, insert_after=insert_after, force_pos=moved)
+        self._set_orb_shown(True, insert_after=insert_after, force_pos=moved or dpi_changed, force_size=dpi_changed)
 
     def is_visible(self) -> bool:
         return self._visible
@@ -662,13 +705,13 @@ class FloatingWidget:
                 }
             else:
                 state = {"label": "No active account", "h5": None, "wk": None, "h5_reset": None, "wk_reset": None}
-            sig = (state["label"], state["h5"], state["wk"], state["h5_reset"], state["wk_reset"])
+            sig = (state["label"], state["h5"], state["wk"], state["h5_reset"], state["wk_reset"], self._orb_size)
             self._state = state
             if force or sig != self._last_sig:
                 self._last_sig = sig
                 if self._orb_hwnd and self._visible:
                     orb_img = _render_orb_image(
-                        ORB_SIZE, state["h5"], state["wk"], state["h5_reset"], state["wk_reset"]
+                        self._orb_size, state["h5"], state["wk"], state["h5_reset"], state["wk_reset"]
                     )
                     _apply_layered_image(self._orb_hwnd, orb_img, self._x, self._y)
                 if self._hovering and self._tip_hwnd and self._visible:
@@ -680,15 +723,19 @@ class FloatingWidget:
         if not self._tip_hwnd or not self._visible or self._dragging:
             return
         st = self._state
-        tip_img = _render_tooltip_image(st["label"], st["h5"], st["wk"], st["h5_reset"], st["wk_reset"])
+        sc = self._scale
+        orb_sz = self._orb_size
+        tip_img = _render_tooltip_image(st["label"], st["h5"], st["wk"], st["h5_reset"], st["wk_reset"], scale=sc)
         tw, th = tip_img.size
         left, top, right, bottom = self._agy_rect if self._agy_rect else _get_work_area()
-        tx = self._x - tw - 10
-        if tx < left + 8:
-            tx = self._x + ORB_SIZE + 10
-        tx = max(left + 6, min(right - tw - 6, tx))
-        ty = self._y + (ORB_SIZE - th) // 2
-        ty = max(top + 6, min(bottom - th - 6, ty))
+        gap = int(round(10 * sc))
+        pad = int(round(6 * sc))
+        tx = self._x - tw - gap
+        if tx < left + int(round(8 * sc)):
+            tx = self._x + orb_sz + gap
+        tx = max(left + pad, min(right - tw - pad, tx))
+        ty = self._y + (orb_sz - th) // 2
+        ty = max(top + pad, min(bottom - th - pad, ty))
         _apply_layered_image(self._tip_hwnd, tip_img, tx, ty)
         insert_after = _window_above(self._orb_hwnd, {self._tip_hwnd}) if self._orb_hwnd else HWND_TOP
         u32.SetWindowPos(self._tip_hwnd, insert_after, tx, ty, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW)
@@ -765,8 +812,9 @@ class FloatingWidget:
                     u32.ReleaseCapture()
                     if self._drag_moved:
                         if self._agy_rect:
-                            self._rel_x = self._x - self._agy_rect[0]
-                            self._rel_y = self._y - self._agy_rect[1]
+                            sc = self._scale or 1.0
+                            self._rel_x = int(round((self._x - self._agy_rect[0]) / sc))
+                            self._rel_y = int(round((self._y - self._agy_rect[1]) / sc))
                         s = self.api._load_settings()
                         if self._rel_x is not None and self._rel_y is not None:
                             s["widget_rel_x"] = self._rel_x
@@ -785,6 +833,9 @@ class FloatingWidget:
                         self._refresh_from_api(force=False)
                 elif wp == TIMER_FOLLOW:
                     self._sync_to_antigravity()
+                return 0
+            if msg in (WM_DPICHANGED, WM_DISPLAYCHANGE):
+                self._sync_to_antigravity()
                 return 0
             if msg == WM_DESTROY:
                 for hh in self._event_hooks:
@@ -822,13 +873,14 @@ class FloatingWidget:
 
         self._orb_hwnd = u32.CreateWindowExW(
             ex_orb, orb_cls, "AGWidget", WS_POPUP,
-            self._x, self._y, ORB_SIZE, ORB_SIZE, 0, 0, hinst, None,
+            self._x, self._y, self._orb_size, self._orb_size, 0, 0, hinst, None,
         )
         self._tip_hwnd = u32.CreateWindowExW(
             ex_tip, tip_cls, "AGWidgetTip", WS_POPUP,
             0, 0, 220, 90, 0, 0, hinst, None,
         )
 
+        self._update_dpi_scale()
         self._refresh_from_api(force=True)
         self._sync_to_antigravity()
 
