@@ -422,15 +422,10 @@ def _get_work_area():
 
 
 def _get_window_rect(hwnd: int):
+    # Use GetWindowRect (not DWMWA_EXTENDED_FRAME_BOUNDS) so coordinates stay in the
+    # same DPI space as SetWindowPos / GetCursorPos across mixed-DPI and Mac Retina RDP.
     rect = wintypes.RECT()
-    res = dwmapi.DwmGetWindowAttribute(
-        wintypes.HWND(hwnd),
-        wintypes.DWORD(DWMWA_EXTENDED_FRAME_BOUNDS),
-        ctypes.byref(rect),
-        ctypes.sizeof(rect),
-    )
-    if res != 0:
-        u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+    u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
     return rect.left, rect.top, rect.right, rect.bottom
 
 
