@@ -979,6 +979,7 @@ class Api:
 
         if fetch_usage:
             self._save_cache()
+            self._notify_widget()
 
         if manifest_dirty:
             try:
@@ -986,6 +987,94 @@ class Api:
             except Exception:
                 pass
         return out
+
+    def _notify_widget(self, force: bool = False):
+        w = getattr(self, "_widget", None)
+        if w is not None:
+            try:
+                w.notify_updated(force=force)
+            except Exception:
+                pass
+
+    def refresh_active_usage(self):
+        """Lightweight live quota fetch for ONLY the currently active account."""
+        try:
+            manifest = core.load_manifest()
+            current = core.get_current_keychain_token()
+            if not current or not manifest:
+                return False
+            current_rt = _extract_refresh_token(current)
+            current_email = _resolve_live_email(current, current_rt)
+
+            active_key = None
+            active_info = None
+            active_tok = ""
+            for key, info in manifest.items():
+                tf = resolve_token_file(info)
+                tok = ""
+                if tf:
+                    with open(tf, "r", encoding="utf-8") as f:
+                        tok = f.read().strip()
+                with self._lock:
+                    cached = self._cache.get(key, {})
+                email = info.get("email") or cached.get("email") or key
+                tok_rt = _extract_refresh_token(tok)
+                if (
+                    tok == current
+                    or (current_rt and tok_rt and tok_rt == current_rt)
+                    or (current_email and email and email.strip().lower() == current_email)
+                ):
+                    active_key = key
+                    active_info = info
+                    active_tok = current if (tok == current or (current_rt and tok_rt == current_rt)) else tok
+                    break
+
+            if not active_key or not active_tok:
+                return False
+
+            with self._lock:
+                cached = dict(self._cache.get(active_key, {}))
+            known = active_info.get("email") or cached.get("email") or active_key
+            u = fetch_gemini_quota_only(active_tok, known_email=known if "@" in known else None)
+            if not u:
+                return False
+
+            email = active_info.get("email") or cached.get("email") or active_key
+            h5 = cached.get("h5")
+            wk = cached.get("week")
+            h5_reset = cached.get("h5_reset")
+            wk_reset = cached.get("week_reset")
+            wk_stale = bool(cached.get("week_stale"))
+            h5_stale = bool(cached.get("h5_stale"))
+
+            if u["week"] is not None:
+                wk, wk_reset, wk_stale = u["week"], u.get("week_reset"), False
+            else:
+                wk_stale = wk is not None
+            if u["h5"] is not None:
+                h5, h5_reset, h5_stale = u["h5"], u.get("h5_reset"), False
+            else:
+                h5_stale = h5 is not None
+            real_email = u.get("email")
+            if real_email and "@" in real_email:
+                email = real_email
+
+            with self._lock:
+                self._cache[active_key] = {
+                    "h5": h5,
+                    "week": wk,
+                    "h5_reset": h5_reset,
+                    "week_reset": wk_reset,
+                    "h5_stale": h5_stale,
+                    "week_stale": wk_stale,
+                    "email": email,
+                }
+            self._save_cache()
+            self._notify_widget()
+            return True
+        except Exception as exc:
+            logging.warning("[WARN] refresh_active_usage failed: %s", exc)
+            return False
 
     def select(self, key, restart):
         self.hide()
@@ -1030,6 +1119,9 @@ class Api:
 
             if restart:
                 _launch_antigravity_windows()
+
+            self._notify_widget(force=True)
+            threading.Thread(target=self.refresh_active_usage, daemon=True).start()
 
     def get_autostart(self):
         return autostart_enabled()

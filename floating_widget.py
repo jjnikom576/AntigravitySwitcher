@@ -55,6 +55,7 @@ WM_MOUSEMOVE = 0x0200
 WM_MOUSELEAVE = 0x02A3
 WM_RBUTTONUP = 0x0205
 WM_TIMER = 0x0113
+WM_APP_REFRESH = 0x8001
 
 TME_LEAVE = 0x00000002
 ULW_ALPHA = 0x00000002
@@ -79,6 +80,7 @@ DWMWA_EXTENDED_FRAME_BOUNDS = 9
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TIMER_REFRESH = 1
 TIMER_FOLLOW = 2
+TIMER_LIVE_FETCH = 3
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 WINEVENTPROC = ctypes.WINFUNCTYPE(
     None,
@@ -179,6 +181,8 @@ u32.SetWindowPos.argtypes = [
 ]
 u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 u32.GetWindow.restype = wintypes.HWND
+u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+u32.PostMessageW.restype = wintypes.BOOL
 try:
     u32.GetDpiForWindow.argtypes = [wintypes.HWND]
     u32.GetDpiForWindow.restype = wintypes.UINT
@@ -553,6 +557,9 @@ class FloatingWidget:
         self._hovering = False
         self._tracking_leave = False
         self._last_sig = None
+        self._last_label = None
+        self._live_fetching = False
+        self._last_live_fetch = 0.0
         self._ready = threading.Event()
         self._wndproc_ref = None
         self._tip_wndproc_ref = None
@@ -688,6 +695,36 @@ class FloatingWidget:
         threading.Thread(target=self._run_loop, name="FloatingWidget", daemon=True).start()
         self._ready.wait(3.0)
 
+    def notify_updated(self, force: bool = False):
+        """Thread-safe signal to re-render the orb on the Win32 UI thread."""
+        if self._orb_hwnd:
+            try:
+                u32.PostMessageW(self._orb_hwnd, WM_APP_REFRESH, 1 if force else 0, 0)
+            except Exception:
+                pass
+
+    def _trigger_live_fetch(self, force: bool = False):
+        """Fetch live quota for the active account in a background thread (non-overlapping)."""
+        if self._live_fetching:
+            return
+        now = time.time()
+        if not force and (now - self._last_live_fetch) < 25.0:
+            return
+        self._live_fetching = True
+        self._last_live_fetch = now
+
+        def _worker():
+            try:
+                if hasattr(self.api, "refresh_active_usage"):
+                    self.api.refresh_active_usage()
+                else:
+                    self.api.get_accounts(fetch_usage=True)
+            finally:
+                self._live_fetching = False
+                self.notify_updated(force=False)
+
+        threading.Thread(target=_worker, name="WidgetLiveFetch", daemon=True).start()
+
     def _refresh_from_api(self, force: bool = False):
         try:
             accs = self.api.get_accounts(fetch_usage=False)
@@ -705,6 +742,8 @@ class FloatingWidget:
                 }
             else:
                 state = {"label": "No active account", "h5": None, "wk": None, "h5_reset": None, "wk_reset": None}
+            account_changed = self._last_label is not None and state["label"] != self._last_label
+            self._last_label = state["label"]
             sig = (state["label"], state["h5"], state["wk"], state["h5_reset"], state["wk_reset"], self._orb_size)
             self._state = state
             if force or sig != self._last_sig:
@@ -716,6 +755,8 @@ class FloatingWidget:
                     _apply_layered_image(self._orb_hwnd, orb_img, self._x, self._y)
                 if self._hovering and self._tip_hwnd and self._visible:
                     self._show_tooltip()
+            if account_changed:
+                self._trigger_live_fetch(force=True)
         except Exception as exc:
             logging.warning("[WARN] floating widget refresh failed: %s", exc)
 
@@ -757,7 +798,7 @@ class FloatingWidget:
         if cmd == 1:
             threading.Thread(target=self.api.toggle, daemon=True).start()
         elif cmd == 2:
-            threading.Thread(target=lambda: (self.api.get_accounts(fetch_usage=True), self._refresh_from_api(True)), daemon=True).start()
+            threading.Thread(target=lambda: (self.api.get_accounts(fetch_usage=True), self.notify_updated(True)), daemon=True).start()
         elif cmd == 3:
             self.set_visible(False)
 
@@ -827,10 +868,17 @@ class FloatingWidget:
                 self._hide_tooltip()
                 self._show_context_menu(hwnd)
                 return 0
+            if msg == WM_APP_REFRESH:
+                if self._visible:
+                    self._refresh_from_api(force=bool(wp))
+                return 0
             if msg == WM_TIMER:
                 if wp == TIMER_REFRESH:
                     if self._visible and self._shown_now:
                         self._refresh_from_api(force=False)
+                elif wp == TIMER_LIVE_FETCH:
+                    if self._visible and self._shown_now:
+                        self._trigger_live_fetch(force=False)
                 elif wp == TIMER_FOLLOW:
                     self._sync_to_antigravity()
                 return 0
@@ -902,8 +950,10 @@ class FloatingWidget:
             if hh:
                 self._event_hooks.append(hh)
 
-        u32.SetTimer(self._orb_hwnd, TIMER_REFRESH, 10000, None)
+        u32.SetTimer(self._orb_hwnd, TIMER_REFRESH, 5000, None)
+        u32.SetTimer(self._orb_hwnd, TIMER_LIVE_FETCH, 30000, None)
         u32.SetTimer(self._orb_hwnd, TIMER_FOLLOW, 200, None)
+        self._trigger_live_fetch(force=True)
         self._ready.set()
 
         msg = wintypes.MSG()
