@@ -93,12 +93,12 @@ def write_token(token):
     else:
         blob = token.encode("utf-8")
 
-    # Ensure unified flag and fresh writer_id are present so Antigravity detects external updates.
+    # Refresh writer_id so Antigravity detects external updates, without forcing
+    # "unified": true on legacy OAuth client tokens (which causes unauthorized_client on refresh).
     unified_blob = blob
     try:
         data = json.loads(blob.decode("utf-8"))
         if isinstance(data, dict):
-            data["unified"] = True
             data["writer_id"] = secrets.token_urlsafe(32)
             unified_blob = json.dumps(data, separators=(",", ":")).encode("utf-8")
     except Exception:

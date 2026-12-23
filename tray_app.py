@@ -223,7 +223,6 @@ def _oauth_browser_login(timeout_sec: int = 180):
         },
         "id_token_email": email,
         "auth_method": "consumer",
-        "unified": True,
         "writer_id": "antigravity-switcher",
     }
     encoded = wincred.PREFIX + base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
@@ -410,6 +409,9 @@ def _refresh_token_blob(tok: str) -> tuple[str, bool]:
         t_obj["token_type"] = res.get("token_type") or t_obj.get("token_type") or "Bearer"
         t_obj["expiry"] = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
         data["token"] = t_obj
+        # Refresh succeeded with core.OAUTH_CLIENT_ID, so this is a legacy-client token;
+        # clear any stale "unified": true flag so Antigravity does not refresh it with the wrong client.
+        data.pop("unified", None)
         fresh = wincred.PREFIX + base64.b64encode(json.dumps(data, separators=(",", ":")).encode("utf-8")).decode("ascii")
         return fresh, True
     except Exception as exc:
@@ -1416,6 +1418,87 @@ def _start_failover_monitor(api):
     threading.Thread(target=_loop, name="FailoverMonitor", daemon=True).start()
 
 
+def _token_seconds_until_expiry(tok: str):
+    """Return seconds remaining until access_token expiry, or None if unparseable."""
+    if not tok:
+        return None
+    import base64
+    from datetime import datetime, timezone
+    import json
+
+    try:
+        raw = base64.b64decode(tok[len(wincred.PREFIX):]).decode("utf-8") if tok.startswith(wincred.PREFIX) else tok
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        t_obj = data.get("token")
+        exp = t_obj.get("expiry") if isinstance(t_obj, dict) else None
+        if not exp or not isinstance(exp, str):
+            return None
+        exp_dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        return (exp_dt - datetime.now(timezone.utc)).total_seconds()
+    except Exception:
+        return None
+
+
+def _start_token_keepalive(api):
+    """Background daemon that proactively refreshes the active legacy OAuth access_token
+    ~15 minutes before its 1-hour expiry and updates Credential Manager with a fresh writer_id."""
+    def _loop():
+        native_unified_rts = set()
+        while True:
+            time.sleep(120.0)
+            try:
+                live_tok = core.get_current_keychain_token()
+                if not live_tok:
+                    continue
+                live_rt = _extract_refresh_token(live_tok)
+                if not live_rt or live_rt in native_unified_rts:
+                    continue
+                secs_left = _token_seconds_until_expiry(live_tok)
+                if secs_left is not None and secs_left > 900.0:
+                    continue
+
+                fresh_tok, refreshed = _refresh_token_blob(live_tok)
+                if not refreshed:
+                    # Likely a native Antigravity unified token; let Antigravity manage it.
+                    native_unified_rts.add(live_rt)
+                    continue
+
+                with api._switch_lock:
+                    curr_after = core.get_current_keychain_token()
+                    if _extract_refresh_token(curr_after) != live_rt:
+                        continue
+                    ok, err = core.set_keychain_token(fresh_tok)
+                    if not ok:
+                        logging.warning("[WARN] keepalive credential write failed: %s", err)
+                        continue
+
+                # Also persist the refreshed token to the matching saved account file.
+                try:
+                    m = core.load_manifest()
+                    for _, info in m.items():
+                        tf = resolve_token_file(info)
+                        if not tf:
+                            continue
+                        with open(tf, "r", encoding="utf-8") as f:
+                            saved = f.read().strip()
+                        if _extract_refresh_token(saved) == live_rt:
+                            with open(tf, "w", encoding="utf-8") as f:
+                                f.write(fresh_tok)
+                            break
+                except Exception as exc:
+                    logging.warning("[WARN] keepalive could not update saved token file: %s", exc)
+
+                logging.info("[INFO] keepalive: proactively refreshed active access_token (was %.0fs left)", secs_left or 0.0)
+            except Exception as exc:
+                logging.warning("[WARN] token keepalive error: %s", exc)
+
+    threading.Thread(target=_loop, name="TokenKeepAlive", daemon=True).start()
+
+
 def main():
     kill_previous_instances()
     logging.info("start pid=%s frozen=%s argv=%s", os.getpid(), IS_FROZEN, sys.argv)
@@ -1474,6 +1557,7 @@ def main():
     api._icon.run_detached()
     _start_tray_watchdog(api._icon)
     _start_failover_monitor(api)
+    _start_token_keepalive(api)
     logging.info("tray icon started")
 
     def on_start():
