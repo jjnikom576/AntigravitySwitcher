@@ -1099,13 +1099,17 @@ def delete_keychain_token():
     return False
 
 def extract_email_from_token(token_str):
-    """Query Google userinfo API to get email associated with access token."""
+    """Extract email from credential JSON metadata or fall back to Google userinfo API."""
     if not token_str or not token_str.startswith('go-keyring-base64:'):
         return None
     try:
         raw_b64 = token_str.split('go-keyring-base64:', 1)[1]
         data = json.loads(base64.b64decode(raw_b64).decode('utf-8'))
-        access_token = data.get('token', {}).get('access_token')
+        if isinstance(data, dict):
+            embedded = (data.get('id_token_email') or data.get('email') or '').strip()
+            if embedded and '@' in embedded:
+                return embedded
+        access_token = data.get('token', {}).get('access_token') if isinstance(data, dict) else None
         if access_token:
             req = urllib.request.Request(
                 'https://www.googleapis.com/oauth2/v3/userinfo',

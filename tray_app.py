@@ -66,15 +66,13 @@ def _extract_refresh_token(tok: str) -> str:
 
 
 _LIVE_EMAIL_CACHE = {}
+_FAILED_AT_CACHE = set()
 
 
 def _resolve_live_email(current_tok: str, current_rt: str) -> str:
-    """Resolve email for the live credential even when id_token_email is omitted."""
+    """Resolve email for the live credential offline via id_token_email first, then cached userinfo."""
     if not current_tok:
         return ""
-    em = (core.extract_email_from_token(current_tok) or "").strip().lower()
-    if em:
-        return em
     if current_rt and current_rt in _LIVE_EMAIL_CACHE:
         return _LIVE_EMAIL_CACHE[current_rt]
     import base64
@@ -87,17 +85,30 @@ def _resolve_live_email(current_tok: str, current_rt: str) -> str:
             if current_tok.startswith(wincred.PREFIX)
             else current_tok
         )
-        at = ((json.loads(raw) or {}).get("token") or {}).get("access_token")
-        if at:
-            req = urllib.request.Request(
-                "https://www.googleapis.com/oauth2/v3/userinfo",
-                headers={"Authorization": f"Bearer {at}"},
-            )
-            with urllib.request.urlopen(req, timeout=2.5) as r:
-                em = (json.loads(r.read().decode("utf-8")).get("email") or "").strip().lower()
-                if em and current_rt:
-                    _LIVE_EMAIL_CACHE[current_rt] = em
-                return em
+        data = json.loads(raw) or {}
+        if isinstance(data, dict):
+            embedded = (data.get("id_token_email") or data.get("email") or "").strip().lower()
+            if embedded and "@" in embedded:
+                if current_rt:
+                    _LIVE_EMAIL_CACHE[current_rt] = embedded
+                return embedded
+            at = (data.get("token") or {}).get("access_token")
+            if at and at not in _FAILED_AT_CACHE:
+                try:
+                    req = urllib.request.Request(
+                        "https://www.googleapis.com/oauth2/v3/userinfo",
+                        headers={"Authorization": f"Bearer {at}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=2.5) as r:
+                        em = (json.loads(r.read().decode("utf-8")).get("email") or "").strip().lower()
+                        if em:
+                            if current_rt:
+                                _LIVE_EMAIL_CACHE[current_rt] = em
+                            return em
+                except Exception:
+                    if len(_FAILED_AT_CACHE) > 64:
+                        _FAILED_AT_CACHE.clear()
+                    _FAILED_AT_CACHE.add(at)
     except Exception:
         pass
     return ""
